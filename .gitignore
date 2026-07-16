@@ -1,0 +1,14 @@
+.venv/
+.env
+__pycache__/
+*.pyc
+.pytest_cache/
+.streamlit/
+data/documents/*
+data/chroma/*
+data/database/*
+data/exports/*
+!data/documents/.gitkeep
+!data/chroma/.gitkeep
+!data/database/.gitkeep
+!data/exports/.gitkeep
