@@ -16,7 +16,13 @@ from src.services.chunk_service import ChunkService
 from src.services.structure_service import StructureService
 from src.structure.models import DocumentSection
 from src.chunking.models import ChunkQualityStatus, ChunkType, KnowledgeChunk
+from src.embedding.config import MISSING_OPENAI_API_KEY_MESSAGE, openai_api_diagnostics, resolve_openai_api_key
 from src.embedding.models import EmbeddingStatus
+from src.vector_index.chroma_store import ChromaVectorStore
+from src.vector_index.config import get_vector_index_config
+from src.vector_index.index_service import IndexService
+from src.vector_index.models import EmbeddingProfile
+from src.vector_index.validator import VectorIndexValidator
 
 
 def format_file_size(size_bytes: int) -> str:
@@ -632,6 +638,7 @@ def render_add_chunk_form(chunk_service: ChunkService, document: DocumentRecord,
 
 def render_embedding_engine(embedding_service: EmbeddingService) -> None:
     st.header("Embedding Engine")
+    st.write(openai_api_diagnostics())
     st.write(
         {
             "provider": embedding_service.provider.provider_name(),
@@ -659,71 +666,139 @@ def render_embedding_engine(embedding_service: EmbeddingService) -> None:
         hide_index=True,
     )
 
-    options = {f"{status.file_name} ({status.document_id})": status.document_id for status in statuses}
-    selected_label = st.selectbox("Embedding document", list(options.keys()))
-    selected_document_id = options[selected_label]
 
-    col1, col2, col3 = st.columns(3)
-    if col1.button("Generate Embeddings"):
-        progress = st.progress(0)
+def render_vector_index(index_service: IndexService, embedding_service: EmbeddingService) -> None:
+    st.header("Vector Index")
+    search_results = []
+    try:
+        index_service.initialize()
+        status = index_service.sync_status()
+        statistics = index_service.statistics()
+        legacy_status = index_service.legacy_status()
+        report = VectorIndexValidator(
+            index_service.database_path,
+            index_service.vector_store,
+            index_service.profile,
+            index_service.config.base_collection_name,
+        ).validate()
+    except RuntimeError as exc:
+        st.error(str(exc))
+        return
+
+    col1, col2, col3, col4 = st.columns(4)
+    col1.metric("Total embeddings", status.total_embeddings)
+    col2.metric("Indexed", status.indexed)
+    col3.metric("Missing", status.missing)
+    col4.metric("Stale", status.stale)
+    st.write(
+        {
+            "base collection name": status.base_collection_name,
+            "active physical collection": status.collection_name,
+            "provider": status.provider,
+            "model": status.model,
+            "dimension": status.dimension,
+            "distance metric": status.distance_metric,
+            "persistence path": status.persistence_path,
+            "orphan vectors": status.orphan,
+            "stored vectors": statistics.total_vectors,
+            "legacy collection detected": "yes" if legacy_status.detected else "no",
+            "legacy migration status": "verified" if legacy_status.migration_verified else legacy_status.blocked_reason or "not migrated",
+        }
+    )
+
+    action1, action2, action3, action4, action5 = st.columns(5)
+    if action1.button("Build Index"):
+        summary = index_service.index_all_documents()
+        st.session_state["vector_index_summary"] = summary
+        st.success(f"Indexed {summary.indexed} vectors.")
+    if action2.button("Rebuild Stale"):
+        summary = index_service.rebuild_stale()
+        st.session_state["vector_index_summary"] = summary
+        st.success(f"Rebuilt {summary.reindexed_stale} stale vectors.")
+    if action3.button("Refresh Status"):
+        st.session_state.pop("vector_index_summary", None)
+    if action4.button("Migrate Legacy Collection", disabled=not legacy_status.detected or not legacy_status.profile_matches_active):
         try:
-            summary = embedding_service.generate_for_document(
-                selected_document_id,
-                include_stale=True,
-                progress_callback=lambda current, total: progress.progress(100 if total == 0 else int(current / total * 100)),
-            )
-            st.session_state["embedding_summary"] = summary
-            st.success(f"Generated {summary.embedded_chunks} embeddings.")
+            migrated_status = index_service.migrate_legacy_collection()
+            st.session_state["legacy_migration_status"] = migrated_status
+            st.success("Legacy collection migration verified.")
         except RuntimeError as exc:
             st.error(str(exc))
-    if col2.button("Regenerate Stale"):
-        progress = st.progress(0)
+    if action5.button("Remove Migrated Legacy Collection", disabled=not legacy_status.migration_verified):
         try:
-            summary = embedding_service.regenerate_stale_for_document(
-                selected_document_id,
-                progress_callback=lambda current, total: progress.progress(100 if total == 0 else int(current / total * 100)),
-            )
-            st.session_state["embedding_summary"] = summary
-            st.success(f"Regenerated {summary.embedded_chunks} stale embeddings.")
+            index_service.remove_migrated_legacy_collection()
+            st.session_state.pop("legacy_migration_status", None)
+            st.success("Migrated legacy collection removed.")
         except RuntimeError as exc:
             st.error(str(exc))
-    if col3.button("Refresh Status"):
-        st.session_state.pop("embedding_summary", None)
 
-    summary = st.session_state.get("embedding_summary")
+    summary = st.session_state.get("vector_index_summary")
     if summary:
         st.write(
             {
-                "provider": summary.provider,
-                "model": summary.model_name,
-                "requested chunks": summary.requested_chunks,
-                "embedded chunks": summary.embedded_chunks,
+                "collection": summary.collection_name,
+                "total embeddings": summary.total_embeddings,
+                "indexed": summary.indexed,
                 "skipped valid": summary.skipped_valid,
-                "failed chunks": summary.failed_chunks,
+                "reindexed stale": summary.reindexed_stale,
+                "deleted orphans": summary.deleted_orphans,
+                "failed": summary.failed,
             }
         )
 
-    previews = embedding_service.list_embedding_previews(selected_document_id)
-    status_filter = st.selectbox("Embedding status filter", ["all"] + [status.value for status in EmbeddingStatus])
-    filtered_previews = previews if status_filter == "all" else [preview for preview in previews if preview.status.value == status_filter]
-    st.dataframe(
-        [
-            {
-                "chunk title": preview.chunk_title,
-                "section": preview.section_title,
-                "pages": preview.page_range,
-                "hash": preview.content_hash,
-                "status": preview.status.value,
-                "provider": preview.provider,
-                "model": preview.model_name,
-                "dimension": preview.dimension,
-                "created": preview.created_at,
-            }
-            for preview in filtered_previews[:200]
-        ],
-        use_container_width=True,
-        hide_index=True,
+    st.write(
+        {
+            "duplicate vectors": len(report.duplicate_vectors),
+            "missing vectors": len(report.missing_vectors),
+            "dimension mismatches": len(report.dimension_mismatches),
+            "orphan vectors": len(report.orphan_vectors),
+            "provider mismatches": len(report.provider_mismatches),
+            "model mismatches": len(report.model_mismatches),
+            "collection identity mismatches": len(report.collection_identity_mismatches),
+        }
     )
+
+    st.subheader("Search Test")
+    st.write(openai_api_diagnostics())
+    st.write(
+        {
+            "active physical collection": status.collection_name,
+            "provider": status.provider,
+            "model": status.model,
+            "dimension": status.dimension,
+            "distance metric": status.distance_metric,
+        }
+    )
+    query = st.text_input("Query sentence")
+    top_k = st.number_input("Top K", min_value=1, max_value=20, value=5, step=1)
+    if st.button("Search Test", disabled=not query.strip()):
+        try:
+            key_resolution = resolve_openai_api_key()
+            if not key_resolution.configured:
+                raise RuntimeError(MISSING_OPENAI_API_KEY_MESSAGE)
+            if not index_service.vector_store.collection_exists():
+                raise RuntimeError(f"Active vector collection does not exist: {status.collection_name}")
+            query_embedding = embedding_service.provider.embed(query.strip())
+            search_results = index_service.search(query_embedding, int(top_k))
+        except RuntimeError as exc:
+            st.error(str(exc))
+
+    if search_results:
+        st.dataframe(
+            [
+                {
+                    "similarity_score": round(result.score, 4),
+                    "chunk title": result.metadata.get("chunk_title", ""),
+                    "section": result.metadata.get("section_title", ""),
+                    "pages": result.metadata.get("page_range", ""),
+                    "document": result.metadata.get("file_name", ""),
+                }
+                for result in search_results
+            ],
+            use_container_width=True,
+            hide_index=True,
+        )
+        st.caption("Search Test only returns nearest chunks. It does not answer the question.")
 
 
 def main() -> None:
@@ -734,6 +809,19 @@ def main() -> None:
     structure_service = StructureService(database_path=database_path)
     chunk_service = ChunkService(database_path=database_path)
     embedding_service = EmbeddingService(database_path=database_path)
+    vector_index_config = get_vector_index_config()
+    embedding_profile = EmbeddingProfile(
+        provider=embedding_service.provider.provider_name(),
+        model=embedding_service.provider.model_name(),
+        dimension=embedding_service.provider.dimension(),
+    )
+    vector_store = ChromaVectorStore(settings.chroma_dir, embedding_profile, vector_index_config)
+    index_service = IndexService(
+        database_path=database_path,
+        vector_store=vector_store,
+        profile=embedding_profile,
+        config=vector_index_config,
+    )
     document_service.initialize()
     structure_service.initialize()
     chunk_service.initialize()
@@ -756,6 +844,7 @@ def main() -> None:
     st.warning("OCR、文档切分、知识检索、向量索引、OpenAI 调用、聊天和配方优化尚未实现。")
 
     render_document_library(document_service, structure_service, chunk_service, embedding_service)
+    render_vector_index(index_service, embedding_service)
 
 
 if __name__ == "__main__":
