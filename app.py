@@ -4,6 +4,7 @@ import streamlit as st
 
 from src.config import get_settings, initialize_data_directories
 from src.database import get_database_path
+from src.embedding.embedding_service import EmbeddingService
 from src.ingestion.pdf_parser import ParsedPDFDocument
 from src.services.document_service import (
     DocumentCategory,
@@ -15,6 +16,7 @@ from src.services.chunk_service import ChunkService
 from src.services.structure_service import StructureService
 from src.structure.models import DocumentSection
 from src.chunking.models import ChunkQualityStatus, ChunkType, KnowledgeChunk
+from src.embedding.models import EmbeddingStatus
 
 
 def format_file_size(size_bytes: int) -> str:
@@ -29,6 +31,7 @@ def render_document_library(
     document_service: DocumentService,
     structure_service: StructureService,
     chunk_service: ChunkService,
+    embedding_service: EmbeddingService,
 ) -> None:
     st.header("Document Library")
 
@@ -68,6 +71,7 @@ def render_document_library(
     render_document_editor(document_service, selected_document)
     render_parse_controls(document_service, selected_document)
     render_document_structure(document_service, structure_service, chunk_service, selected_document)
+    render_embedding_engine(embedding_service)
 
 
 def render_filters() -> tuple[DocumentCategory | None, str | None, bool | None, str | None]:
@@ -626,6 +630,102 @@ def render_add_chunk_form(chunk_service: ChunkService, document: DocumentRecord,
             st.error(str(exc))
 
 
+def render_embedding_engine(embedding_service: EmbeddingService) -> None:
+    st.header("Embedding Engine")
+    st.write(
+        {
+            "provider": embedding_service.provider.provider_name(),
+            "model": embedding_service.provider.model_name(),
+            "dimension": embedding_service.provider.dimension(),
+        }
+    )
+    statuses = embedding_service.list_document_statuses()
+    if not statuses:
+        st.info("No knowledge chunks available for embedding.")
+        return
+
+    st.dataframe(
+        [
+            {
+                "document": status.file_name,
+                "chunks": status.chunk_count,
+                "embedded": status.embedded,
+                "missing": status.missing,
+                "stale": status.stale,
+            }
+            for status in statuses
+        ],
+        use_container_width=True,
+        hide_index=True,
+    )
+
+    options = {f"{status.file_name} ({status.document_id})": status.document_id for status in statuses}
+    selected_label = st.selectbox("Embedding document", list(options.keys()))
+    selected_document_id = options[selected_label]
+
+    col1, col2, col3 = st.columns(3)
+    if col1.button("Generate Embeddings"):
+        progress = st.progress(0)
+        try:
+            summary = embedding_service.generate_for_document(
+                selected_document_id,
+                include_stale=True,
+                progress_callback=lambda current, total: progress.progress(100 if total == 0 else int(current / total * 100)),
+            )
+            st.session_state["embedding_summary"] = summary
+            st.success(f"Generated {summary.embedded_chunks} embeddings.")
+        except RuntimeError as exc:
+            st.error(str(exc))
+    if col2.button("Regenerate Stale"):
+        progress = st.progress(0)
+        try:
+            summary = embedding_service.regenerate_stale_for_document(
+                selected_document_id,
+                progress_callback=lambda current, total: progress.progress(100 if total == 0 else int(current / total * 100)),
+            )
+            st.session_state["embedding_summary"] = summary
+            st.success(f"Regenerated {summary.embedded_chunks} stale embeddings.")
+        except RuntimeError as exc:
+            st.error(str(exc))
+    if col3.button("Refresh Status"):
+        st.session_state.pop("embedding_summary", None)
+
+    summary = st.session_state.get("embedding_summary")
+    if summary:
+        st.write(
+            {
+                "provider": summary.provider,
+                "model": summary.model_name,
+                "requested chunks": summary.requested_chunks,
+                "embedded chunks": summary.embedded_chunks,
+                "skipped valid": summary.skipped_valid,
+                "failed chunks": summary.failed_chunks,
+            }
+        )
+
+    previews = embedding_service.list_embedding_previews(selected_document_id)
+    status_filter = st.selectbox("Embedding status filter", ["all"] + [status.value for status in EmbeddingStatus])
+    filtered_previews = previews if status_filter == "all" else [preview for preview in previews if preview.status.value == status_filter]
+    st.dataframe(
+        [
+            {
+                "chunk title": preview.chunk_title,
+                "section": preview.section_title,
+                "pages": preview.page_range,
+                "hash": preview.content_hash,
+                "status": preview.status.value,
+                "provider": preview.provider,
+                "model": preview.model_name,
+                "dimension": preview.dimension,
+                "created": preview.created_at,
+            }
+            for preview in filtered_previews[:200]
+        ],
+        use_container_width=True,
+        hide_index=True,
+    )
+
+
 def main() -> None:
     settings = get_settings()
     directory_status = initialize_data_directories(settings)
@@ -633,9 +733,11 @@ def main() -> None:
     document_service = DocumentService(database_path=database_path, documents_dir=settings.documents_dir)
     structure_service = StructureService(database_path=database_path)
     chunk_service = ChunkService(database_path=database_path)
+    embedding_service = EmbeddingService(database_path=database_path)
     document_service.initialize()
     structure_service.initialize()
     chunk_service.initialize()
+    embedding_service.initialize()
 
     st.title("胶粘剂工程师智能体")
     st.subheader("当前阶段：本地文档管理与 PDF 解析元数据")
@@ -653,7 +755,7 @@ def main() -> None:
     st.write("本阶段支持本地 SQLite 文档库、显式同步、分类、可编辑备注、解析元数据保存和单页文本预览。")
     st.warning("OCR、文档切分、知识检索、向量索引、OpenAI 调用、聊天和配方优化尚未实现。")
 
-    render_document_library(document_service, structure_service, chunk_service)
+    render_document_library(document_service, structure_service, chunk_service, embedding_service)
 
 
 if __name__ == "__main__":

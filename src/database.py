@@ -1,10 +1,19 @@
 from __future__ import annotations
 
 import sqlite3
+from datetime import UTC, datetime
 from pathlib import Path
 
 
 DATABASE_FILE_NAME = "adhesive_engineer.db"
+
+
+SCHEMA_MIGRATIONS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS schema_migrations (
+    name TEXT PRIMARY KEY,
+    applied_at TEXT NOT NULL
+)
+"""
 
 
 DOCUMENTS_SCHEMA = """
@@ -71,6 +80,29 @@ CREATE TABLE IF NOT EXISTS knowledge_chunks (
 )
 """
 
+CHUNK_EMBEDDINGS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS chunk_embeddings (
+    id TEXT PRIMARY KEY,
+    chunk_id TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    model_name TEXT NOT NULL,
+    embedding_dimension INTEGER NOT NULL,
+    embedding_blob BLOB NOT NULL,
+    content_hash TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE(chunk_id, provider, model_name)
+)
+"""
+
+
+MIGRATIONS: tuple[tuple[str, str], ...] = (
+    ("0001_create_documents", DOCUMENTS_SCHEMA),
+    ("0002_create_document_sections", DOCUMENT_SECTIONS_SCHEMA),
+    ("0003_create_knowledge_chunks", KNOWLEDGE_CHUNKS_SCHEMA),
+    ("0004_create_chunk_embeddings", CHUNK_EMBEDDINGS_SCHEMA),
+)
+
 
 def get_database_path(database_dir: Path) -> Path:
     return database_dir / DATABASE_FILE_NAME
@@ -85,7 +117,14 @@ def connect_database(database_path: Path) -> sqlite3.Connection:
 
 def initialize_database(database_path: Path) -> None:
     with connect_database(database_path) as connection:
-        connection.execute(DOCUMENTS_SCHEMA)
-        connection.execute(DOCUMENT_SECTIONS_SCHEMA)
-        connection.execute(KNOWLEDGE_CHUNKS_SCHEMA)
+        connection.execute(SCHEMA_MIGRATIONS_SCHEMA)
+        for migration_name, migration_sql in MIGRATIONS:
+            connection.execute(migration_sql)
+            connection.execute(
+                """
+                INSERT OR IGNORE INTO schema_migrations (name, applied_at)
+                VALUES (?, ?)
+                """,
+                (migration_name, datetime.now(UTC).isoformat()),
+            )
         connection.commit()
