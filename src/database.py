@@ -95,12 +95,23 @@ CREATE TABLE IF NOT EXISTS chunk_embeddings (
 )
 """
 
+INDEX_STATE_SCHEMA = """
+CREATE TABLE IF NOT EXISTS index_state (
+    id TEXT PRIMARY KEY,
+    stale INTEGER NOT NULL,
+    reason TEXT,
+    changed_at TEXT,
+    last_indexed_at TEXT
+)
+"""
+
 
 MIGRATIONS: tuple[tuple[str, str], ...] = (
     ("0001_create_documents", DOCUMENTS_SCHEMA),
     ("0002_create_document_sections", DOCUMENT_SECTIONS_SCHEMA),
     ("0003_create_knowledge_chunks", KNOWLEDGE_CHUNKS_SCHEMA),
     ("0004_create_chunk_embeddings", CHUNK_EMBEDDINGS_SCHEMA),
+    ("0005_create_index_state", INDEX_STATE_SCHEMA),
 )
 
 

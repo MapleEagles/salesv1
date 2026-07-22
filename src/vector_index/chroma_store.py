@@ -93,6 +93,7 @@ class ChromaVectorStore:
                 chunk_id=chunk_id,
                 score=1.0 / (1.0 + float(distance)),
                 metadata=dict(metadata or {}),
+                raw_distance=float(distance),
             )
             for chunk_id, metadata, distance in zip(ids, metadatas, distances)
         ]

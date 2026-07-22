@@ -44,7 +44,7 @@ class DocumentRecord:
     id: str
     file_name: str
     relative_path: str
-    category: DocumentCategory
+    category: DocumentCategory | str
     file_size_bytes: int
     modified_at: str
     file_hash: str
@@ -215,7 +215,7 @@ class DocumentService:
     def update_editable_fields(
         self,
         document_id: str,
-        category: DocumentCategory,
+        category: DocumentCategory | str,
         is_enabled: bool,
         notes: str | None,
     ) -> None:
@@ -228,7 +228,7 @@ class DocumentService:
                 SET category = ?, is_enabled = ?, notes = ?, updated_at = ?
                 WHERE id = ?
                 """,
-                (category.value, 1 if is_enabled else 0, notes, now, document_id),
+                (category_to_value(category), 1 if is_enabled else 0, notes, now, document_id),
             )
             connection.commit()
 
@@ -304,7 +304,7 @@ def record_from_row(row: sqlite3.Row) -> DocumentRecord:
         id=row["id"],
         file_name=row["file_name"],
         relative_path=row["relative_path"],
-        category=DocumentCategory(row["category"]),
+        category=parse_category(row["category"]),
         file_size_bytes=row["file_size_bytes"],
         modified_at=row["modified_at"],
         file_hash=row["file_hash"],
@@ -326,6 +326,17 @@ def infer_category(relative_path: str) -> DocumentCategory:
     if len(parts) < 2:
         return DocumentCategory.UNCATEGORIZED
     return CATEGORY_FOLDER_MAP.get(parts[0], DocumentCategory.UNCATEGORIZED)
+
+
+def parse_category(value: str) -> DocumentCategory | str:
+    try:
+        return DocumentCategory(value)
+    except ValueError:
+        return value
+
+
+def category_to_value(category: DocumentCategory | str) -> str:
+    return category.value if isinstance(category, DocumentCategory) else category
 
 
 def hash_file(file_path: Path, cache: dict[Path, str] | None = None) -> str:

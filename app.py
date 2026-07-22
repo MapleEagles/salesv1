@@ -1,16 +1,26 @@
 from __future__ import annotations
 
+import html
+import re
+import sqlite3
+import time
+
 import streamlit as st
 
 from src.config import get_settings, initialize_data_directories
 from src.database import get_database_path
+from src.documents.lifecycle_service import DocumentLifecycleResult, DocumentLifecycleService
+from src.documents.upload_service import DocumentUploadService, UploadBatchResult, UploadCandidate
 from src.embedding.embedding_service import EmbeddingService
+from src.indexing.index_state import IndexStateService, IndexStalenessStatus
 from src.ingestion.pdf_parser import ParsedPDFDocument
 from src.services.document_service import (
     DocumentCategory,
     DocumentRecord,
     DocumentService,
     StoredParseStatus,
+    SynchronizationSummary,
+    category_to_value,
 )
 from src.services.chunk_service import ChunkService
 from src.services.structure_service import StructureService
@@ -18,6 +28,20 @@ from src.structure.models import DocumentSection
 from src.chunking.models import ChunkQualityStatus, ChunkType, KnowledgeChunk
 from src.embedding.config import MISSING_OPENAI_API_KEY_MESSAGE, openai_api_diagnostics, resolve_openai_api_key
 from src.embedding.models import EmbeddingStatus
+from src.evaluation.models import RetrievalEvaluationResult, RetrievalEvaluationStatus, RetrievalEvaluationSummary
+from src.evaluation.retrieval_evaluator import (
+    DEFAULT_DATASET_PATH,
+    DEFAULT_RESULTS_DIR,
+    RetrievalEvaluator,
+    load_evaluation_cases,
+    save_evaluation_reports,
+    summarize_results,
+)
+from src.rag.models import RAGRequest, RAGResult
+from src.rag.service import AnswerGenerationStageError, PromptBuildStageError, RAGService, RetrievalStageError
+from src.retrieval.models import DEFAULT_TITLE_WEIGHT, RetrievalQuery, RetrievalResult, RetrievalValidationReport, RetrievedChunk
+from src.retrieval.retriever import Retriever
+from src.retrieval.validator import RetrievalValidator
 from src.vector_index.chroma_store import ChromaVectorStore
 from src.vector_index.config import get_vector_index_config
 from src.vector_index.index_service import IndexService
@@ -38,13 +62,20 @@ def render_document_library(
     structure_service: StructureService,
     chunk_service: ChunkService,
     embedding_service: EmbeddingService,
+    upload_service: DocumentUploadService,
+    lifecycle_service: DocumentLifecycleService,
+    index_state_service: IndexStateService,
 ) -> None:
     st.header("Document Library")
+    render_index_status_indicator(index_state_service.get_index_status())
+    render_document_import(document_service, upload_service, index_state_service)
 
-    if st.button("Synchronize Document Library"):
+    if st.button("Synchronize Document Library", key="document_library_sync_button"):
         summary = document_service.synchronize()
         st.session_state["sync_summary"] = summary
         st.session_state.pop("selected_parsed_document", None)
+        if summary.added > 0 or summary.changed > 0 or summary.missing > 0:
+            index_state_service.mark_index_stale("library_synchronized_with_changes")
 
     sync_summary = st.session_state.get("sync_summary")
     if sync_summary:
@@ -74,10 +105,78 @@ def render_document_library(
 
     selected_document = select_document(documents)
     render_document_details(selected_document)
+    render_document_lifecycle_controls(document_service, lifecycle_service, index_state_service, selected_document)
     render_document_editor(document_service, selected_document)
     render_parse_controls(document_service, selected_document)
     render_document_structure(document_service, structure_service, chunk_service, selected_document)
     render_embedding_engine(embedding_service)
+
+
+def render_document_import(
+    document_service: DocumentService,
+    upload_service: DocumentUploadService,
+    index_state_service: IndexStateService,
+) -> None:
+    st.subheader("Import PDF Documents")
+    uploaded_files = st.file_uploader(
+        "Select one or more PDF files",
+        type=["pdf"],
+        accept_multiple_files=True,
+        key="document_upload_files",
+    )
+    if st.button("Import Documents", type="primary", key="document_upload_import_button"):
+        candidates = [
+            UploadCandidate(filename=uploaded_file.name, content=uploaded_file.getvalue())
+            for uploaded_file in uploaded_files or []
+        ]
+        if not candidates:
+            st.session_state["document_upload_last_result"] = UploadBatchResult(())
+            st.warning("Select at least one PDF file before importing.")
+        else:
+            batch_result = upload_service.import_batch(candidates)
+            st.session_state["document_upload_last_result"] = batch_result
+            if batch_result.should_synchronize:
+                summary = document_service.synchronize()
+                st.session_state["sync_summary"] = summary
+                st.session_state.pop("selected_parsed_document", None)
+                index_state_service.mark_index_stale("documents_uploaded")
+                st.success(f"Imported {batch_result.successful_count} PDF file(s) and synchronized the document library.")
+            else:
+                st.warning("No files were imported. Document library synchronization was not run.")
+
+    batch_result = st.session_state.get("document_upload_last_result")
+    if batch_result:
+        render_upload_batch_result(batch_result)
+
+
+def render_upload_batch_result(batch_result: UploadBatchResult) -> None:
+    st.dataframe(
+        [
+            {
+                "Original filename": result.original_filename,
+                "Status": result.status.value,
+                "Stored filename": result.final_filename or "",
+                "Relative destination": result.relative_path or "",
+                "Reason": result.reason or "",
+            }
+            for result in batch_result.results
+        ],
+        width="stretch",
+        hide_index=True,
+    )
+
+
+def render_index_status_indicator(status: IndexStalenessStatus) -> None:
+    if status.stale:
+        details = f" Reason: {status.reason or 'document_library_changed'}."
+        if status.changed_at:
+            details += f" Changed at: {status.changed_at}."
+        st.warning(f"Vector index may be out of date because the document library changed.{details} Go to Vector Index and rebuild the index.")
+    else:
+        message = "Vector index is up to date."
+        if status.last_indexed_at:
+            message += f" Last indexed at: {status.last_indexed_at}."
+        st.success(message)
 
 
 def render_filters() -> tuple[DocumentCategory | None, str | None, bool | None, str | None]:
@@ -113,7 +212,7 @@ def render_document_table(documents: list[DocumentRecord]) -> None:
         [
             {
                 "file name": document.file_name,
-                "category": document.category.value,
+                "category": category_to_value(document.category),
                 "relative path": document.relative_path,
                 "page count": document.page_count,
                 "characters": document.total_character_count,
@@ -124,7 +223,7 @@ def render_document_table(documents: list[DocumentRecord]) -> None:
             }
             for document in documents
         ],
-        use_container_width=True,
+        width="stretch",
         hide_index=True,
     )
 
@@ -142,7 +241,7 @@ def render_document_details(document: DocumentRecord) -> None:
             {"field": "document id", "value": document.id},
             {"field": "file hash", "value": document.file_hash},
             {"field": "relative path", "value": document.relative_path},
-            {"field": "category", "value": document.category.value},
+            {"field": "category", "value": category_to_value(document.category)},
             {"field": "size", "value": format_file_size(document.file_size_bytes)},
             {"field": "modified time", "value": document.modified_at},
             {"field": "page count", "value": document.page_count},
@@ -155,24 +254,97 @@ def render_document_details(document: DocumentRecord) -> None:
     )
 
 
-def render_document_editor(document_service: DocumentService, document: DocumentRecord) -> None:
-    st.subheader("Editable Metadata")
-    with st.form(f"edit-{document.id}"):
-        category_values = [category.value for category in DocumentCategory]
-        selected_category = st.selectbox(
-            "Category",
-            category_values,
-            index=category_values.index(document.category.value),
+def render_document_lifecycle_controls(
+    document_service: DocumentService,
+    lifecycle_service: DocumentLifecycleService,
+    index_state_service: IndexStateService,
+    document: DocumentRecord,
+) -> None:
+    st.subheader("Document Lifecycle")
+    st.caption(f"Current enabled state: {'Enabled' if document.is_enabled else 'Disabled'}")
+    state_col1, state_col2 = st.columns(2)
+    if state_col1.button("Enable document", disabled=document.is_enabled, key=f"document_lifecycle_enable_{document.id}"):
+        result = lifecycle_service.update_document_enabled(document, True)
+        render_lifecycle_result(result)
+        if result.index_marked_stale:
+            index_state_service.mark_index_stale("document_enabled_changed")
+    if state_col2.button("Disable document", disabled=not document.is_enabled, key=f"document_lifecycle_disable_{document.id}"):
+        result = lifecycle_service.update_document_enabled(document, False)
+        render_lifecycle_result(result)
+        if result.index_marked_stale:
+            index_state_service.mark_index_stale("document_enabled_changed")
+
+    with st.form(f"document_lifecycle_category_{document.id}"):
+        category = st.text_input("Document category", value=category_to_value(document.category), key=f"document_lifecycle_category_input_{document.id}")
+        category_submitted = st.form_submit_button("Update Document Category", key=f"document_lifecycle_category_submit_{document.id}")
+    if category_submitted:
+        result = lifecycle_service.update_document_category(document, category)
+        render_lifecycle_result(result)
+        if result.index_marked_stale:
+            index_state_service.mark_index_stale("document_category_changed")
+
+    if lifecycle_service.can_delete_document(document):
+        confirm = st.checkbox(
+            "I understand this will permanently delete the uploaded PDF.",
+            key=f"document_lifecycle_delete_confirm_{document.id}",
         )
-        is_enabled = st.checkbox("Enabled", value=document.is_enabled)
+        if st.button(
+            "Delete Uploaded Document",
+            disabled=not confirm,
+            key=f"document_lifecycle_delete_button_{document.id}",
+        ):
+            result = lifecycle_service.delete_uploaded_document(document)
+            if result.success:
+                try:
+                    summary = document_service.synchronize()
+                except RuntimeError as exc:
+                    st.error(f"Uploaded PDF was deleted, but synchronization failed: {clean_ui_error(exc)}")
+                    index_state_service.mark_index_stale("document_deleted")
+                else:
+                    st.session_state["sync_summary"] = summary
+                    st.session_state.pop("selected_parsed_document", None)
+                    index_state_service.mark_index_stale("document_deleted")
+                    st.success("Uploaded PDF deleted and document library synchronized.")
+                    render_sync_summary(summary)
+            else:
+                render_lifecycle_result(result)
+    else:
+        st.info("Only documents imported through the upload interface can be deleted here.")
+
+
+def render_lifecycle_result(result: DocumentLifecycleResult) -> None:
+    if result.success and result.status.value != "Unchanged":
+        st.success(result.message)
+    elif result.success:
+        st.info(result.message)
+    else:
+        st.error(result.message)
+
+
+def render_sync_summary(summary: SynchronizationSummary) -> None:
+    st.write(
+        {
+            "discovered": summary.discovered,
+            "added": summary.added,
+            "changed": summary.changed,
+            "unchanged": summary.unchanged,
+            "missing": summary.missing,
+            "errors": summary.errors,
+        }
+    )
+
+
+def render_document_editor(document_service: DocumentService, document: DocumentRecord) -> None:
+    st.subheader("Editable Notes")
+    with st.form(f"edit-{document.id}"):
         notes = st.text_area("Notes", value=document.notes or "", height=120)
         submitted = st.form_submit_button("Save Editable Metadata")
 
     if submitted:
         document_service.update_editable_fields(
             document_id=document.id,
-            category=DocumentCategory(selected_category),
-            is_enabled=is_enabled,
+            category=document.category,
+            is_enabled=document.is_enabled,
             notes=notes.strip() or None,
         )
         st.success("Editable metadata saved.")
@@ -298,7 +470,7 @@ def render_structure_summary(document_id: str, structure_service: StructureServi
                     }
                     for diagnostic in diagnostics[:300]
                 ],
-                use_container_width=True,
+                width="stretch",
                 hide_index=True,
             )
 
@@ -344,7 +516,7 @@ def render_structure_table(sections: list[DocumentSection]) -> list[DocumentSect
             }
             for section in displayed_sections
         ],
-        use_container_width=True,
+        width="stretch",
         hide_index=True,
     )
     if len(filtered_sections) > len(displayed_sections):
@@ -507,7 +679,7 @@ def render_knowledge_chunks(
                     }
                     for item in result.debug[:300]
                 ],
-                use_container_width=True,
+                width="stretch",
                 hide_index=True,
             )
 
@@ -570,7 +742,7 @@ def render_chunk_table(chunks: list[KnowledgeChunk], sections: list[DocumentSect
             }
             for chunk in displayed
         ],
-        use_container_width=True,
+        width="stretch",
         hide_index=True,
     )
     return displayed
@@ -662,13 +834,18 @@ def render_embedding_engine(embedding_service: EmbeddingService) -> None:
             }
             for status in statuses
         ],
-        use_container_width=True,
+        width="stretch",
         hide_index=True,
     )
 
 
-def render_vector_index(index_service: IndexService, embedding_service: EmbeddingService) -> None:
+def render_vector_index(
+    index_service: IndexService,
+    embedding_service: EmbeddingService,
+    index_state_service: IndexStateService,
+) -> None:
     st.header("Vector Index")
+    render_index_status_indicator(index_state_service.get_index_status())
     search_results = []
     try:
         index_service.initialize()
@@ -707,24 +884,44 @@ def render_vector_index(index_service: IndexService, embedding_service: Embeddin
     )
 
     action1, action2, action3, action4, action5 = st.columns(5)
-    if action1.button("Build Index"):
-        summary = index_service.index_all_documents()
-        st.session_state["vector_index_summary"] = summary
-        st.success(f"Indexed {summary.indexed} vectors.")
-    if action2.button("Rebuild Stale"):
-        summary = index_service.rebuild_stale()
-        st.session_state["vector_index_summary"] = summary
-        st.success(f"Rebuilt {summary.reindexed_stale} stale vectors.")
-    if action3.button("Refresh Status"):
+    if action1.button("Build Index", key="vector_index_build_button"):
+        try:
+            summary = index_service.index_all_documents()
+        except RuntimeError as exc:
+            st.error(str(exc))
+        else:
+            st.session_state["vector_index_summary"] = summary
+            if summary.failed == 0:
+                index_state_service.mark_index_fresh()
+            st.success(f"Indexed {summary.indexed} vectors.")
+    if action2.button("Rebuild Stale", key="vector_index_rebuild_stale_button"):
+        try:
+            summary = index_service.rebuild_stale()
+        except RuntimeError as exc:
+            st.error(str(exc))
+        else:
+            st.session_state["vector_index_summary"] = summary
+            if summary.failed == 0:
+                index_state_service.mark_index_fresh()
+            st.success(f"Rebuilt {summary.reindexed_stale} stale vectors.")
+    if action3.button("Refresh Status", key="vector_index_refresh_status_button"):
         st.session_state.pop("vector_index_summary", None)
-    if action4.button("Migrate Legacy Collection", disabled=not legacy_status.detected or not legacy_status.profile_matches_active):
+    if action4.button(
+        "Migrate Legacy Collection",
+        disabled=not legacy_status.detected or not legacy_status.profile_matches_active,
+        key="vector_index_migrate_legacy_button",
+    ):
         try:
             migrated_status = index_service.migrate_legacy_collection()
             st.session_state["legacy_migration_status"] = migrated_status
             st.success("Legacy collection migration verified.")
         except RuntimeError as exc:
             st.error(str(exc))
-    if action5.button("Remove Migrated Legacy Collection", disabled=not legacy_status.migration_verified):
+    if action5.button(
+        "Remove Migrated Legacy Collection",
+        disabled=not legacy_status.migration_verified,
+        key="vector_index_remove_legacy_button",
+    ):
         try:
             index_service.remove_migrated_legacy_collection()
             st.session_state.pop("legacy_migration_status", None)
@@ -769,9 +966,9 @@ def render_vector_index(index_service: IndexService, embedding_service: Embeddin
             "distance metric": status.distance_metric,
         }
     )
-    query = st.text_input("Query sentence")
-    top_k = st.number_input("Top K", min_value=1, max_value=20, value=5, step=1)
-    if st.button("Search Test", disabled=not query.strip()):
+    query = st.text_input("Query sentence", key="vector_index_query_sentence")
+    top_k = st.number_input("Top K", min_value=1, max_value=20, value=5, step=1, key="vector_index_top_k")
+    if st.button("Search Test", disabled=not query.strip(), key="vector_index_search_test_button"):
         try:
             key_resolution = resolve_openai_api_key()
             if not key_resolution.configured:
@@ -795,10 +992,644 @@ def render_vector_index(index_service: IndexService, embedding_service: Embeddin
                 }
                 for result in search_results
             ],
-            use_container_width=True,
+            width="stretch",
             hide_index=True,
         )
         st.caption("Search Test only returns nearest chunks. It does not answer the question.")
+
+
+def render_retrieval_engine(
+    retriever: Retriever,
+    document_service: DocumentService,
+    structure_service: StructureService,
+) -> None:
+    st.header("Retrieval Engine")
+    st.caption("Evidence retrieval only. No answer generation, chat, RAG, or prompt construction is performed.")
+    documents = document_service.list_documents()
+    document_options = {f"{document.file_name} ({document.id})": document.id for document in documents}
+    section_options: dict[str, str] = {}
+    for document in documents:
+        for section in structure_service.list_sections(document.id):
+            section_options[f"{document.file_name} / {section.title} ({section.id})"] = section.id
+
+    with st.form("retrieval_form", clear_on_submit=False):
+        selected_document_labels = st.multiselect(
+            "Document filter",
+            list(document_options.keys()),
+            key="retrieval_document_filter",
+        )
+        selected_section_labels = st.multiselect(
+            "Section filter",
+            list(section_options.keys()),
+            key="retrieval_section_filter",
+        )
+        selected_chunk_types = tuple(
+            st.multiselect(
+                "Chunk type filter",
+                [item.value for item in ChunkType],
+                key="retrieval_chunk_type_filter",
+            )
+        )
+
+        query_text = st.text_area("Retrieval query", height=100, key="retrieval_query_text")
+        col1, col2, col3, col4 = st.columns(4)
+        top_k = col1.number_input("Top K", min_value=1, max_value=20, value=5, step=1, key="retrieval_top_k")
+        fetch_k = col2.number_input("Fetch K", min_value=1, max_value=100, value=20, step=1, key="retrieval_fetch_k")
+        minimum_similarity = col3.slider(
+            "Minimum similarity",
+            min_value=0.0,
+            max_value=1.0,
+            value=0.0,
+            step=0.05,
+            key="retrieval_minimum_similarity",
+        )
+        title_weight = col4.slider(
+            "Title Weight",
+            min_value=0.0,
+            max_value=0.3,
+            value=DEFAULT_TITLE_WEIGHT,
+            step=0.01,
+            key="retrieval_title_weight",
+        )
+        include_neighbors = st.checkbox("Include neighboring chunks", value=False, key="retrieval_include_neighbors")
+        submitted = st.form_submit_button(
+            "Run Retrieval",
+            type="primary",
+            width="stretch",
+            key="retrieval_run_button",
+        )
+
+    selected_document_ids = tuple(document_options[label] for label in selected_document_labels)
+    selected_section_ids = tuple(section_options[label] for label in selected_section_labels)
+
+    if submitted:
+        cleaned_query = query_text.strip()
+        if not cleaned_query:
+            st.session_state["retrieval_last_query"] = ""
+            st.session_state["retrieval_last_result"] = None
+            st.session_state["retrieval_last_error"] = "Enter a retrieval query."
+            st.session_state.pop("retrieval_last_validation", None)
+            st.session_state.pop("retrieval_last_elapsed_ms", None)
+        else:
+            query = RetrievalQuery(
+                text=cleaned_query,
+                top_k=int(top_k),
+                fetch_k=int(fetch_k),
+                minimum_similarity=float(minimum_similarity),
+                document_ids=selected_document_ids or None,
+                section_ids=selected_section_ids or None,
+                chunk_types=selected_chunk_types or None,
+                include_neighbors=include_neighbors,
+                title_weight=float(title_weight),
+            )
+            try:
+                started_at = time.perf_counter()
+                with st.spinner("Retrieving evidence..."):
+                    result = retriever.retrieve(query)
+                elapsed_ms = (time.perf_counter() - started_at) * 1000
+                validation = RetrievalValidator(retriever.database_path, retriever.profile).validate(result)
+            except (RuntimeError, ValueError, OSError, sqlite3.Error) as exc:
+                st.session_state["retrieval_last_result"] = None
+                st.session_state["retrieval_last_error"] = clean_ui_error(exc)
+                st.session_state.pop("retrieval_last_validation", None)
+                st.session_state.pop("retrieval_last_elapsed_ms", None)
+            else:
+                st.session_state["retrieval_last_query"] = cleaned_query
+                st.session_state["retrieval_last_result"] = result
+                st.session_state["retrieval_last_error"] = None
+                st.session_state["retrieval_last_validation"] = validation
+                st.session_state["retrieval_last_elapsed_ms"] = elapsed_ms
+
+    error_message = st.session_state.get("retrieval_last_error")
+    result = st.session_state.get("retrieval_last_result")
+    validation = st.session_state.get("retrieval_last_validation")
+    if not result:
+        if error_message == "Enter a retrieval query.":
+            st.warning(error_message)
+        elif error_message:
+            st.error(f"Retrieval failed: {error_message}")
+        return
+
+    elapsed_ms = st.session_state.get("retrieval_last_elapsed_ms")
+    render_retrieval_summary(result, elapsed_ms)
+    if result.diagnostics.status.value not in {"success", "no_results"}:
+        st.error(result.diagnostics.message)
+        render_retrieval_diagnostics(result, validation)
+        return
+    if not result.chunks:
+        st.info("No relevant chunks found.")
+        render_retrieval_diagnostics(result, validation)
+        return
+
+    render_retrieval_results_table(result)
+    render_retrieval_result_cards(result)
+    render_retrieval_diagnostics(result, validation)
+
+
+def render_retrieval_summary(result: RetrievalResult, elapsed_ms: float | None) -> None:
+    st.subheader("Retrieval Summary")
+    st.markdown(f"**Query:**\n\n{result.query.text.strip()}")
+    col1, col2, col3, col4 = st.columns(4)
+    col1.metric("Top K", result.query.top_k)
+    col2.metric("Fetch K", result.query.fetch_k)
+    col3.metric("Returned", f"{result.diagnostics.returned} / {result.diagnostics.fetched}")
+    col4.metric("Elapsed", f"{elapsed_ms:.0f} ms" if elapsed_ms is not None else "N/A")
+    col5, col6, col7 = st.columns(3)
+    col5.metric("Provider", result.diagnostics.active_provider or "N/A")
+    col6.metric("Model", result.diagnostics.active_model or "N/A")
+    col7.metric("Vector Profile", f"{result.diagnostics.active_provider or 'N/A'} / {result.diagnostics.active_dimension or 'N/A'}")
+
+
+def render_retrieval_results_table(result: RetrievalResult) -> None:
+    st.subheader("Top Results")
+    st.dataframe(
+        [
+            {
+                "Rank": chunk.rank,
+                "Final Score": round(chunk.final_score if chunk.final_score is not None else chunk.similarity_score, 4),
+                "Vector Score": round(chunk.vector_score if chunk.vector_score is not None else chunk.similarity_score, 4),
+                "Title Score": round(chunk.title_score, 4),
+                "Raw Distance": round(chunk.raw_distance, 4),
+                "Document": chunk.document_title,
+                "Section": chunk.section_title,
+                "Pages": chunk.metadata.get("page_range", ""),
+                "Chunk Type": chunk.chunk_type,
+            }
+            for chunk in sorted(result.chunks, key=lambda item: item.rank)
+        ],
+        width="stretch",
+        hide_index=True,
+    )
+
+
+def render_retrieval_result_cards(result: RetrievalResult) -> None:
+    st.subheader("Result Details")
+    for chunk in sorted(result.chunks, key=lambda item: item.rank):
+        title = chunk.section_title or chunk.document_title or chunk.chunk_id
+        with st.expander(f"#{chunk.rank} {title}", expanded=chunk.rank == 1):
+            render_retrieval_result_card(chunk, result.query.text)
+
+
+def render_retrieval_result_card(chunk: RetrievedChunk, query_text: str) -> None:
+    col1, col2, col3 = st.columns(3)
+    col1.metric("Final Score", f"{(chunk.final_score if chunk.final_score is not None else chunk.similarity_score):.4f}")
+    col2.metric("Vector Score", f"{(chunk.vector_score if chunk.vector_score is not None else chunk.similarity_score):.4f}")
+    col3.metric("Title Score", f"{chunk.title_score:.4f}")
+    st.caption(f"Raw distance: {chunk.raw_distance:.4f} | Chunk type: {chunk.chunk_type}")
+    st.markdown(f"**Document:** {chunk.document_title}")
+    st.markdown(f"**Pages:** {chunk.metadata.get('page_range', '')}")
+    st.markdown(f"**Chunk ID:** `{chunk.chunk_id}`")
+    st.markdown(f"**Section ID:** `{chunk.section_id}`")
+    with st.expander("Metadata", expanded=False):
+        st.dataframe([chunk.metadata], width="stretch", hide_index=True)
+    if st.button("Copy Evidence", key=f"retrieval_copy_evidence_{chunk.chunk_id}"):
+        st.session_state["retrieval_copy_buffer"] = chunk.text
+        st.success("Evidence text is shown below for copying.")
+    if st.session_state.get("retrieval_copy_buffer") == chunk.text:
+        st.code(chunk.text, language="text")
+    st.markdown("**Evidence Text**")
+    st.markdown(highlight_query_terms(chunk.text, query_text), unsafe_allow_html=True)
+    for neighbor in chunk.neighbors:
+        with st.expander(f"{neighbor.direction.title()} neighbor: {neighbor.chunk_id}", expanded=False):
+            st.markdown(f"**Section ID:** `{neighbor.section_id}`")
+            st.markdown(f"**Chunk Type:** {neighbor.chunk_type}")
+            st.markdown(highlight_query_terms(neighbor.text, query_text), unsafe_allow_html=True)
+
+
+def render_retrieval_diagnostics(
+    result: RetrievalResult,
+    validation: RetrievalValidationReport | None,
+) -> None:
+    with st.expander("Diagnostics", expanded=False):
+        col1, col2, col3, col4 = st.columns(4)
+        col1.metric("Fetched", result.diagnostics.fetched)
+        col2.metric("Filtered", result.diagnostics.after_filters)
+        col3.metric("Deduplicated", result.diagnostics.after_deduplication)
+        col4.metric("Returned", result.diagnostics.returned)
+        col_section1, col_section2 = st.columns(2)
+        col_section1.metric("Unique Sections", result.diagnostics.unique_sections)
+        col_section2.metric("Section Duplicates Removed", result.diagnostics.section_duplicates_removed)
+        if validation:
+            col5, col6, col7, col8 = st.columns(4)
+            col5.metric("Validation", "OK" if validation.is_valid else "Check")
+            col6.metric("Duplicates", len(validation.duplicate_results))
+            col7.metric("Ranking Errors", len(validation.invalid_ranking_order))
+            col8.metric("Profile Mismatch", len(validation.profile_mismatches))
+            col9, col10, col11 = st.columns(3)
+            col9.metric("Missing Chunks", len(validation.missing_chunk_ids))
+            col10.metric("Missing Sections", len(validation.missing_sections))
+            col11.metric("Missing Documents", len(validation.missing_documents))
+
+
+def highlight_query_terms(text: str, query_text: str) -> str:
+    escaped_text = html.escape(text)
+    terms = sorted({term.lower() for term in re.findall(r"[\w\u4e00-\u9fff]+", query_text) if len(term) >= 2}, key=len, reverse=True)
+    for term in terms[:12]:
+        escaped_term = html.escape(term)
+        escaped_text = re.sub(
+            re.escape(escaped_term),
+            lambda match: f"<mark>{match.group(0)}</mark>",
+            escaped_text,
+            flags=re.IGNORECASE,
+        )
+    return escaped_text.replace("\n", "<br>")
+
+
+def clean_ui_error(exc: BaseException) -> str:
+    message = str(exc).strip().splitlines()[0] if str(exc).strip() else "Unexpected retrieval error."
+    return message
+
+
+def render_rag_debug(rag_service: RAGService, default_model: str) -> None:
+    st.header("RAG Debug")
+    st.caption("Runs one grounded RAG request. No chat history, agents, tools, web search, retries, or streaming are used.")
+
+    with st.form("rag_debug_form", clear_on_submit=False):
+        question = st.text_area("Question", height=120, key="rag_debug_question")
+        col1, col2, col3, col4 = st.columns(4)
+        top_k = col1.number_input("Top K", min_value=1, max_value=20, value=5, step=1, key="rag_debug_top_k")
+        fetch_k = col2.number_input("Fetch K", min_value=1, max_value=100, value=20, step=1, key="rag_debug_fetch_k")
+        minimum_similarity = col3.slider(
+            "Minimum Similarity",
+            min_value=0.0,
+            max_value=1.0,
+            value=0.0,
+            step=0.05,
+            key="rag_debug_minimum_similarity",
+        )
+        title_weight = col4.slider(
+            "Title Weight",
+            min_value=0.0,
+            max_value=0.3,
+            value=DEFAULT_TITLE_WEIGHT,
+            step=0.01,
+            key="rag_debug_title_weight",
+        )
+        col5, col6 = st.columns(2)
+        max_evidence_items = col5.number_input(
+            "Maximum Evidence Items",
+            min_value=1,
+            max_value=20,
+            value=5,
+            step=1,
+            key="rag_debug_max_evidence_items",
+        )
+        max_context_characters = col6.number_input(
+            "Maximum Context Characters",
+            min_value=1,
+            max_value=50000,
+            value=12000,
+            step=500,
+            key="rag_debug_max_context_characters",
+        )
+        col7, col8, col9 = st.columns(3)
+        generation_model = col7.text_input("Generation Model", value=default_model, key="rag_debug_generation_model")
+        temperature = col8.slider(
+            "Temperature",
+            min_value=0.0,
+            max_value=1.0,
+            value=0.1,
+            step=0.05,
+            key="rag_debug_temperature",
+        )
+        max_output_tokens = col9.number_input(
+            "Maximum Output Tokens",
+            min_value=1,
+            max_value=8000,
+            value=1200,
+            step=100,
+            key="rag_debug_max_output_tokens",
+        )
+        validate_citations = st.checkbox("Validate Citations", value=True, key="rag_debug_validate_citations")
+        submitted = st.form_submit_button(
+            "Run Grounded RAG",
+            type="primary",
+            width="stretch",
+            key="rag_debug_run_button",
+        )
+
+    if submitted:
+        cleaned_question = question.strip()
+        st.session_state["rag_debug_last_result"] = None
+        try:
+            if not cleaned_question:
+                raise ValueError("Enter a question before running grounded RAG.")
+            if int(fetch_k) < int(top_k):
+                raise ValueError("Fetch K must be greater than or equal to Top K.")
+            request = RAGRequest(
+                query=cleaned_question,
+                top_k=int(top_k),
+                fetch_k=int(fetch_k),
+                minimum_similarity=float(minimum_similarity),
+                title_weight=float(title_weight),
+                max_evidence_items=int(max_evidence_items),
+                max_context_characters=int(max_context_characters),
+                model=generation_model.strip() or default_model,
+                temperature=float(temperature),
+                max_output_tokens=int(max_output_tokens),
+                validate_citations=validate_citations,
+            )
+            st.session_state["rag_debug_last_request"] = request
+            with st.spinner("Running grounded RAG..."):
+                result = rag_service.run(request)
+        except ValueError as exc:
+            st.session_state["rag_debug_last_request"] = None
+            st.session_state["rag_debug_last_error"] = clean_ui_error(exc)
+        except RetrievalStageError as exc:
+            st.session_state["rag_debug_last_error"] = f"Retrieval stage failed: {clean_ui_error(exc.__cause__ or exc)}"
+        except PromptBuildStageError as exc:
+            st.session_state["rag_debug_last_error"] = f"Prompt build stage failed: {clean_ui_error(exc.__cause__ or exc)}"
+        except AnswerGenerationStageError as exc:
+            st.session_state["rag_debug_last_error"] = f"Answer generation stage failed: {clean_ui_error(exc.__cause__ or exc)}"
+        except RuntimeError as exc:
+            st.session_state["rag_debug_last_error"] = clean_ui_error(exc)
+        else:
+            st.session_state["rag_debug_last_result"] = result
+            st.session_state["rag_debug_last_error"] = None
+
+    error_message = st.session_state.get("rag_debug_last_error")
+    if error_message:
+        st.error(error_message)
+
+    result = st.session_state.get("rag_debug_last_result")
+    if result:
+        render_rag_debug_result(result)
+
+
+def render_rag_debug_result(result: RAGResult) -> None:
+    st.subheader("Grounded Answer")
+    if result.answer.insufficient_evidence:
+        st.warning("The answer is marked as insufficient evidence.")
+    if result.answer.unsupported_citation_ids:
+        st.warning(f"Unsupported citations: {', '.join(result.answer.unsupported_citation_ids)}")
+    st.markdown(result.answer.answer_text)
+
+    col1, col2, col3, col4 = st.columns(4)
+    col1.metric("Model", result.answer.model)
+    col2.metric("Finish Reason", result.answer.finish_reason or "N/A")
+    col3.metric("Cited Evidence", len(result.answer.cited_evidence_ids))
+    col4.metric("Unsupported Citations", len(result.answer.unsupported_citation_ids))
+    usage = result.answer.usage
+    if usage:
+        token1, token2, token3 = st.columns(3)
+        token1.metric("Input Tokens", usage.input_tokens if usage.input_tokens is not None else "N/A")
+        token2.metric("Output Tokens", usage.output_tokens if usage.output_tokens is not None else "N/A")
+        token3.metric("Total Tokens", usage.total_tokens if usage.total_tokens is not None else "N/A")
+    st.caption(f"Cited evidence IDs: {', '.join(result.answer.cited_evidence_ids) or 'None'}")
+
+    render_rag_evidence(result)
+    render_rag_diagnostics(result)
+    render_rag_retrieval_results(result)
+    render_rag_excluded_evidence(result)
+    render_rag_prompt_inspection(result)
+
+
+def render_rag_evidence(result: RAGResult) -> None:
+    st.subheader("Citation Evidence")
+    cited = set(result.answer.cited_evidence_ids)
+    if not result.prompt.included_evidence:
+        st.info("No included evidence.")
+        return
+    for evidence in result.prompt.included_evidence:
+        state = "cited" if evidence.evidence_id in cited else "available, uncited"
+        with st.expander(f"[{evidence.evidence_id}] {evidence.section_title or evidence.chunk_id} - {state}", expanded=evidence.evidence_id in cited):
+            st.caption(state.title())
+            col1, col2 = st.columns(2)
+            col1.markdown(f"**Source:** {evidence.source_name or 'Unknown source'}")
+            col2.markdown(f"**Final score:** {evidence.final_score:.4f}" if evidence.final_score is not None else "**Final score:** N/A")
+            st.markdown(f"**Document ID:** `{evidence.document_id}`")
+            st.markdown(f"**Section ID:** `{evidence.section_id}`")
+            st.markdown(f"**Chunk ID:** `{evidence.chunk_id}`")
+            st.markdown("**Included Content**")
+            st.markdown(evidence.content)
+
+
+def render_rag_diagnostics(result: RAGResult) -> None:
+    st.subheader("RAG Diagnostics")
+    col1, col2, col3, col4 = st.columns(4)
+    col1.metric("Retrieved", result.diagnostics.retrieval_result_count)
+    col2.metric("Included Evidence", result.diagnostics.included_evidence_count)
+    col3.metric("Excluded Evidence", result.diagnostics.excluded_evidence_count)
+    col4.metric("Context Characters", result.diagnostics.context_character_count)
+    col5, col6, col7 = st.columns(3)
+    col5.metric("Cited Evidence", result.diagnostics.cited_evidence_count)
+    col6.metric("Unsupported Citations", result.diagnostics.unsupported_citation_count)
+    col7.metric("Insufficient Evidence", "Yes" if result.diagnostics.insufficient_evidence else "No")
+
+
+def render_rag_retrieval_results(result: RAGResult) -> None:
+    with st.expander("Retrieval Results", expanded=False):
+        chunks = [chunk for retrieval_result in result.retrieval_results for chunk in retrieval_result.chunks]
+        if not chunks:
+            st.info("No retrieval results.")
+            return
+        st.dataframe(
+            [
+                {
+                    "Rank": chunk.rank,
+                    "Section": chunk.section_title,
+                    "Source": chunk_source_name(chunk),
+                    "Final Score": round(chunk.final_score if chunk.final_score is not None else chunk.similarity_score, 4),
+                    "Vector Score": round(chunk.vector_score if chunk.vector_score is not None else chunk.similarity_score, 4),
+                    "Title Score": round(chunk.title_score, 4),
+                    "Chunk Excerpt": excerpt_text(chunk.text),
+                }
+                for chunk in sorted(chunks, key=lambda item: item.rank)
+            ],
+            width="stretch",
+            hide_index=True,
+        )
+
+
+def render_rag_excluded_evidence(result: RAGResult) -> None:
+    if not result.prompt.excluded_evidence:
+        return
+    with st.expander("Excluded Evidence", expanded=False):
+        st.dataframe(
+            [
+                {
+                    "Evidence": excluded.evidence.evidence_id or excluded.evidence.chunk_id,
+                    "Section": excluded.evidence.section_title,
+                    "Reason": excluded.reason,
+                }
+                for excluded in result.prompt.excluded_evidence
+            ],
+            width="stretch",
+            hide_index=True,
+        )
+
+
+def render_rag_prompt_inspection(result: RAGResult) -> None:
+    with st.expander("Prompt Inspection", expanded=False):
+        st.markdown("**System Prompt**")
+        st.code(result.prompt.system_prompt, language="text")
+        st.markdown("**User Prompt**")
+        st.code(result.prompt.user_prompt, language="text")
+
+
+def chunk_source_name(chunk: RetrievedChunk) -> str:
+    return str(chunk.metadata.get("source_name") or chunk.metadata.get("file_name") or chunk.document_title or "")
+
+
+def excerpt_text(text: str, limit: int = 240) -> str:
+    cleaned = re.sub(r"\s+", " ", text).strip()
+    if len(cleaned) <= limit:
+        return cleaned
+    return f"{cleaned[: limit - 3].rstrip()}..."
+
+
+def render_retrieval_evaluation(retriever: Retriever) -> None:
+    st.header("Retrieval Evaluation")
+    st.caption("Measures whether retrieval returns expected evidence sections. No answer generation is performed.")
+    dataset_path = DEFAULT_DATASET_PATH
+    st.markdown(f"**Dataset:** `{dataset_path}`")
+    try:
+        cases = load_evaluation_cases(dataset_path)
+    except (RuntimeError, ValueError) as exc:
+        st.error(f"Unable to load evaluation dataset: {clean_ui_error(exc)}")
+        return
+
+    st.metric("Evaluation Cases", len(cases))
+    col1, col2, col3, col4 = st.columns(4)
+    top_k = col1.number_input("Evaluation Top K", min_value=1, max_value=20, value=5, step=1, key="evaluation_top_k")
+    fetch_k = col2.number_input("Evaluation Fetch K", min_value=1, max_value=100, value=20, step=1, key="evaluation_fetch_k")
+    minimum_similarity = col3.slider(
+        "Evaluation Minimum Similarity",
+        min_value=0.0,
+        max_value=1.0,
+        value=0.0,
+        step=0.05,
+        key="evaluation_minimum_similarity",
+    )
+    title_weight = col4.slider(
+        "Evaluation Title Weight",
+        min_value=0.0,
+        max_value=0.3,
+        value=DEFAULT_TITLE_WEIGHT,
+        step=0.01,
+        key="evaluation_title_weight",
+    )
+
+    if st.button("Run Evaluation", type="primary", width="stretch", key="evaluation_run_button"):
+        evaluator = RetrievalEvaluator(retriever)
+        progress = st.progress(0, text="Running retrieval evaluation...")
+        results: list[RetrievalEvaluationResult] = []
+        for index, case in enumerate(cases, start=1):
+            results.append(
+                evaluator.evaluate_case(
+                    case,
+                    top_k=int(top_k),
+                    fetch_k=int(fetch_k),
+                    minimum_similarity=float(minimum_similarity),
+                    title_weight=float(title_weight),
+                )
+            )
+            progress.progress(index / len(cases), text=f"Evaluated {index} of {len(cases)} cases")
+        summary = summarize_results(
+            tuple(results),
+            top_k=int(top_k),
+            fetch_k=int(fetch_k),
+            minimum_similarity=float(minimum_similarity),
+            title_weight=float(title_weight),
+        )
+        try:
+            report_paths = save_evaluation_reports(summary, DEFAULT_RESULTS_DIR)
+        except OSError as exc:
+            st.session_state["evaluation_last_error"] = f"Evaluation completed, but report export failed: {clean_ui_error(exc)}"
+        else:
+            st.session_state["evaluation_last_report_paths"] = tuple(str(path) for path in report_paths)
+            st.session_state["evaluation_last_error"] = None
+        st.session_state["evaluation_last_summary"] = summary
+        progress.empty()
+
+    error_message = st.session_state.get("evaluation_last_error")
+    if error_message:
+        st.error(error_message)
+
+    summary = st.session_state.get("evaluation_last_summary")
+    if not summary:
+        return
+
+    render_evaluation_summary(summary)
+    render_evaluation_results(summary)
+
+
+def render_evaluation_summary(summary: RetrievalEvaluationSummary) -> None:
+    st.subheader("Evaluation Summary")
+    col1, col2, col3, col4, col5, col6 = st.columns(6)
+    col1.metric("Cases", summary.total_cases)
+    col2.metric("Top-1", f"{summary.top1_accuracy:.2%}")
+    col3.metric("Top-3", f"{summary.top3_accuracy:.2%}")
+    col4.metric("Top-5", f"{summary.top5_recall:.2%}")
+    col5.metric("MRR", f"{summary.mean_reciprocal_rank:.3f}")
+    col6.metric("Errors", summary.error_cases)
+    report_paths = st.session_state.get("evaluation_last_report_paths")
+    if report_paths:
+        st.caption(f"Reports: {report_paths[0]} and {report_paths[1]}")
+
+
+def render_evaluation_results(summary: RetrievalEvaluationSummary) -> None:
+    st.subheader("Evaluation Results")
+    filter_choice = st.selectbox(
+        "Filter results",
+        ["All", "Top-1 misses", "Top-3 misses", "Top-5 misses", "Errors"],
+        key="evaluation_result_filter",
+    )
+    filtered_results = filter_evaluation_results(summary.results, filter_choice)
+    st.dataframe(
+        [
+            {
+                "Case": result.case_id,
+                "Status": result.status.value,
+                "Expected Rank": result.expected_rank or "",
+                "Top-1": result.top1_hit,
+                "Top-3": result.top3_hit,
+                "Top-5": result.top5_hit,
+                "Reciprocal Rank": round(result.reciprocal_rank, 4),
+                "Query": result.query,
+            }
+            for result in filtered_results
+        ],
+        width="stretch",
+        hide_index=True,
+    )
+    for result in filtered_results:
+        title = f"{result.case_id} - {result.status.value}"
+        with st.expander(title, expanded=result.status != RetrievalEvaluationStatus.MATCHED):
+            st.markdown(f"**Query:** {result.query}")
+            st.markdown(f"**Expected sections:** {' | '.join(result.expected_section_titles)}")
+            st.markdown(f"**Expected rank:** {result.expected_rank or 'Not found'}")
+            if result.error_message:
+                st.error(result.error_message)
+            st.dataframe(
+                [
+                    {
+                        "Rank": index,
+                        "Section": title,
+                        "Final Score": round(result.returned_final_scores[index - 1], 4) if index <= len(result.returned_final_scores) else "",
+                        "Vector Score": round(result.returned_vector_scores[index - 1], 4) if index <= len(result.returned_vector_scores) else "",
+                        "Title Score": round(result.returned_title_scores[index - 1], 4) if index <= len(result.returned_title_scores) else "",
+                    }
+                    for index, title in enumerate(result.returned_section_titles, start=1)
+                ],
+                width="stretch",
+                hide_index=True,
+            )
+
+
+def filter_evaluation_results(
+    results: tuple[RetrievalEvaluationResult, ...],
+    filter_choice: str,
+) -> tuple[RetrievalEvaluationResult, ...]:
+    if filter_choice == "Top-1 misses":
+        return tuple(result for result in results if not result.top1_hit)
+    if filter_choice == "Top-3 misses":
+        return tuple(result for result in results if not result.top3_hit)
+    if filter_choice == "Top-5 misses":
+        return tuple(result for result in results if not result.top5_hit)
+    if filter_choice == "Errors":
+        return tuple(result for result in results if result.status == RetrievalEvaluationStatus.ERROR)
+    return results
 
 
 def main() -> None:
@@ -809,6 +1640,7 @@ def main() -> None:
     structure_service = StructureService(database_path=database_path)
     chunk_service = ChunkService(database_path=database_path)
     embedding_service = EmbeddingService(database_path=database_path)
+    index_state_service = IndexStateService(database_path)
     vector_index_config = get_vector_index_config()
     embedding_profile = EmbeddingProfile(
         provider=embedding_service.provider.provider_name(),
@@ -822,6 +1654,14 @@ def main() -> None:
         profile=embedding_profile,
         config=vector_index_config,
     )
+    retriever = Retriever(
+        database_path=database_path,
+        embedding_provider=embedding_service.provider,
+        vector_store=vector_store,
+        profile=embedding_profile,
+        config=vector_index_config,
+    )
+    rag_service = RAGService(retriever=retriever)
     document_service.initialize()
     structure_service.initialize()
     chunk_service.initialize()
@@ -839,13 +1679,49 @@ def main() -> None:
     )
 
     st.write(f"OpenAI API 状态：{'已配置' if settings.openai_api_configured else '未配置'}")
+    st.table(
+        [
+            {"Configuration": name, "Status": "Configured" if configured else "Not configured"}
+            for name, configured in settings.openai_configuration_status().items()
+        ]
+    )
     st.write("当前功能说明")
     st.write("本阶段支持本地 SQLite 文档库、显式同步、分类、可编辑备注、解析元数据保存和单页文本预览。")
     st.warning("OCR、文档切分、知识检索、向量索引、OpenAI 调用、聊天和配方优化尚未实现。")
 
-    render_document_library(document_service, structure_service, chunk_service, embedding_service)
-    render_vector_index(index_service, embedding_service)
+    page = st.sidebar.radio(
+        "Navigation",
+        [
+            "Document Library",
+            "Vector Index",
+            "Retrieval Debug",
+            "Retrieval Evaluation",
+            "RAG Debug",
+        ],
+        key="app_navigation",
+    )
+    if page == "Document Library":
+        upload_service = DocumentUploadService(settings.documents_dir, settings.max_upload_size_mb)
+        lifecycle_service = DocumentLifecycleService(document_service)
+        render_document_library(
+            document_service,
+            structure_service,
+            chunk_service,
+            embedding_service,
+            upload_service,
+            lifecycle_service,
+            index_state_service,
+        )
+    elif page == "Vector Index":
+        render_vector_index(index_service, embedding_service, index_state_service)
+    elif page == "Retrieval Debug":
+        render_retrieval_engine(retriever, document_service, structure_service)
+    elif page == "Retrieval Evaluation":
+        render_retrieval_evaluation(retriever)
+    elif page == "RAG Debug":
+        render_rag_debug(rag_service, settings.openai_generation_model)
 
 
 if __name__ == "__main__":
     main()
+

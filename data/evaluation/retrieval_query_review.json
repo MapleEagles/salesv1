@@ -1,0 +1,32 @@
+[
+  {
+    "case_id": "sales_002",
+    "original_query": "销售人员为什么不能过度依赖单个客户？",
+    "ambiguity_assessment": "Moderately ambiguous: it can retrieve broad relationship-building, buyer-perspective, and patience sections, but the intended evidence is specifically about overestimating a single customer's ability to advance a project.",
+    "recommended_revised_query": "为什么销售人员不能把客户想得过于强大，并把项目推进完全寄托在单个客户身上？",
+    "reason": "The revised query names the core intent: customer capability limits and the risk of entrusting project advancement to one customer.",
+    "current_expected_titles": [
+      "客户能力分析：别把客户想得太有能耐",
+      "客户并非万能：思维盲区与销售误区的警示"
+    ],
+    "recommended_expected_titles": [
+      "客户能力分析：别把客户想得太有能耐",
+      "客户并非万能：思维盲区与销售误区的警示"
+    ]
+  },
+  {
+    "case_id": "sales_005",
+    "original_query": "销售项目中应该如何制定报价和价格策略？",
+    "ambiguity_assessment": "Broad but acceptable: the query covers project pricing, quote structure, and negotiation tactics, so multiple returned pricing sections directly answer different parts of it.",
+    "recommended_revised_query": "销售项目中如何设计报价结构、预留谈判空间，并通过项目包装争取价格资源？",
+    "reason": "The revised query separates quote structure, negotiation room, and project packaging, matching the accepted evidence sections more precisely.",
+    "current_expected_titles": [
+      "销售中的价格策略与项目包装技巧"
+    ],
+    "recommended_expected_titles": [
+      "切片报价的技巧与策略",
+      "销售中的价格策略与项目包装技巧",
+      "报价谈判技巧：策略与心理博弈"
+    ]
+  }
+]

@@ -40,6 +40,7 @@ class VectorSearchResult:
     chunk_id: str
     score: float
     metadata: VectorMetadata
+    raw_distance: float | None = None
 
 
 @dataclass(frozen=True)

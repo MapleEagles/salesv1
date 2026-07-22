@@ -1,0 +1,160 @@
+{
+  "total_cases": 5,
+  "successful_cases": 5,
+  "failed_cases": 0,
+  "error_cases": 0,
+  "top1_accuracy": 0.6,
+  "top3_accuracy": 0.8,
+  "top5_recall": 1.0,
+  "mean_reciprocal_rank": 0.7166666666666667,
+  "mean_expected_rank": 2.0,
+  "results": [
+    {
+      "case_id": "sales_001",
+      "query": "作为原材料供应商，如何提高客户粘性？",
+      "expected_section_titles": [
+        "原材料供应商的销售策略与客户粘性构建"
+      ],
+      "returned_section_titles": [
+        "原材料供应商的销售策略与客户粘性构建",
+        "如何在市场中突破：客户忠诚度与销售策略",
+        "如何处理客气而疏远的客户关系？销售实战经验分享",
+        "技术交流后如何保持客户粘性",
+        "原材料销售：突破成熟供应商壁垒"
+      ],
+      "expected_rank": 1,
+      "top1_hit": true,
+      "top3_hit": true,
+      "top5_hit": true,
+      "reciprocal_rank": 1.0,
+      "status": "matched",
+      "error_message": "",
+      "returned_scores": [
+        0.7617431084067215,
+        0.7104733613397195,
+        0.6973096297939108,
+        0.6948730896516807,
+        0.6935198458956489
+      ]
+    },
+    {
+      "case_id": "sales_002",
+      "query": "销售人员为什么不能过度依赖单个客户？",
+      "expected_section_titles": [
+        "客户能力分析：别把客户想得太有能耐",
+        "客户并非万能：思维盲区与销售误区的警示"
+      ],
+      "returned_section_titles": [
+        "销售中的人脉建设",
+        "销售之道：耐心与策略的平衡",
+        "如何从买方视角看待销售",
+        "客户并非万能：思维盲区与销售误区的警示",
+        "销售瓶颈：从胆量到束缚，如何突破限制"
+      ],
+      "expected_rank": 4,
+      "top1_hit": false,
+      "top3_hit": false,
+      "top5_hit": true,
+      "reciprocal_rank": 0.25,
+      "status": "matched",
+      "error_message": "",
+      "returned_scores": [
+        0.719551066302451,
+        0.7167637199613669,
+        0.712836811800758,
+        0.7109138640444422,
+        0.7082706088283652
+      ]
+    },
+    {
+      "case_id": "sales_003",
+      "query": "投标分析需要重点分析哪些因素？",
+      "expected_section_titles": [
+        "投标分析的关键要素与方法"
+      ],
+      "returned_section_titles": [
+        "投标分析的关键要素与方法",
+        "逢标必投策略的价值与个人收益",
+        "逢标必投的参与价值分析",
+        "招标前与大领导沟通的关键要点",
+        "如何判断项目是否有苗头"
+      ],
+      "expected_rank": 1,
+      "top1_hit": true,
+      "top3_hit": true,
+      "top5_hit": true,
+      "reciprocal_rank": 1.0,
+      "status": "matched",
+      "error_message": "",
+      "returned_scores": [
+        0.735968954678723,
+        0.6689617697078616,
+        0.66386722509882,
+        0.661201352353554,
+        0.6496109431530951
+      ]
+    },
+    {
+      "case_id": "sales_004",
+      "query": "客户拒绝见面时，销售人员应该如何判断原因？",
+      "expected_section_titles": [
+        "销售心态：区分观察与主观判断"
+      ],
+      "returned_section_titles": [
+        "销售成长：从害怕拒绝到利用拒绝",
+        "客户不再理会你？可能是这原因",
+        "销售心态：区分观察与主观判断",
+        "客户的害羞与销售的技巧",
+        "应对客户拒绝见面的策略"
+      ],
+      "expected_rank": 3,
+      "top1_hit": false,
+      "top3_hit": true,
+      "top5_hit": true,
+      "reciprocal_rank": 0.3333333333333333,
+      "status": "matched",
+      "error_message": "",
+      "returned_scores": [
+        0.7297413372767363,
+        0.7107624624473613,
+        0.7076040666908141,
+        0.7041248839658932,
+        0.7027373438956338
+      ]
+    },
+    {
+      "case_id": "sales_005",
+      "query": "销售项目中应该如何制定报价和价格策略？",
+      "expected_section_titles": [
+        "切片报价的技巧与策略",
+        "销售中的价格策略与项目包装技巧",
+        "报价谈判技巧：策略与心理博弈"
+      ],
+      "returned_section_titles": [
+        "切片报价的技巧与策略",
+        "销售中的价格策略与项目包装技巧",
+        "客户询价后无音如何有效跟进",
+        "电话拜访与线下见面的策略",
+        "报价谈判技巧：策略与心理博弈"
+      ],
+      "expected_rank": 1,
+      "top1_hit": true,
+      "top3_hit": true,
+      "top5_hit": true,
+      "reciprocal_rank": 1.0,
+      "status": "matched",
+      "error_message": "",
+      "returned_scores": [
+        0.7374322646395255,
+        0.7195486900496751,
+        0.7164101808616711,
+        0.7095441445852777,
+        0.7071259865053927
+      ]
+    }
+  ],
+  "generated_at": "2026-07-22T03:13:04.459046+00:00",
+  "top_k": 5,
+  "fetch_k": 20,
+  "minimum_similarity": 0.0
+}

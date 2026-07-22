@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from pydantic import Field, SecretStr, field_serializer
+from pydantic import Field, SecretStr, field_serializer, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -27,7 +27,24 @@ class Settings(BaseSettings):
 
     openai_api_key: SecretStr | None = Field(default=None, repr=False)
     openai_chat_model: str = Field(default="gpt-4.1-mini")
+    openai_generation_model: str = Field(default="gpt-4.1-mini")
     openai_embedding_model: str = Field(default="text-embedding-3-small")
+    max_upload_size_mb: int = Field(default=25)
+
+    @field_validator("openai_generation_model", "openai_embedding_model")
+    @classmethod
+    def validate_openai_model_name(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("OpenAI model names must not be blank.")
+        return cleaned
+
+    @field_validator("max_upload_size_mb")
+    @classmethod
+    def validate_max_upload_size_mb(cls, value: int) -> int:
+        if value < 1:
+            raise ValueError("MAX_UPLOAD_SIZE_MB must be at least 1.")
+        return value
 
     @property
     def openai_api_configured(self) -> bool:
@@ -46,6 +63,13 @@ class Settings(BaseSettings):
             "chroma": self.chroma_dir,
             "database": self.database_dir,
             "exports": self.exports_dir,
+        }
+
+    def openai_configuration_status(self) -> dict[str, bool]:
+        return {
+            "OPENAI_API_KEY": self.openai_api_configured,
+            "OPENAI_GENERATION_MODEL": bool(self.openai_generation_model.strip()),
+            "OPENAI_EMBEDDING_MODEL": bool(self.openai_embedding_model.strip()),
         }
 
 

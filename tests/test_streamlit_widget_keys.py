@@ -1,0 +1,573 @@
+from __future__ import annotations
+
+import ast
+from pathlib import Path
+
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+APP_PATH = PROJECT_ROOT / "app.py"
+KEYED_WIDGETS = {
+    "button",
+    "form_submit_button",
+    "number_input",
+    "text_input",
+    "text_area",
+    "selectbox",
+    "multiselect",
+    "checkbox",
+    "slider",
+    "file_uploader",
+}
+
+
+def function_node(module: ast.Module, name: str) -> ast.FunctionDef:
+    for node in module.body:
+        if isinstance(node, ast.FunctionDef) and node.name == name:
+            return node
+    raise AssertionError(f"Function not found: {name}")
+
+
+def widget_calls(node: ast.AST) -> list[ast.Call]:
+    calls: list[ast.Call] = []
+    for child in ast.walk(node):
+        if isinstance(child, ast.Call) and isinstance(child.func, ast.Attribute) and child.func.attr in KEYED_WIDGETS:
+            calls.append(child)
+    return calls
+
+
+def key_value(call: ast.Call) -> str | None:
+    for keyword in call.keywords:
+        if keyword.arg == "key":
+            if isinstance(keyword.value, ast.Constant) and isinstance(keyword.value.value, str):
+                return keyword.value.value
+            if isinstance(keyword.value, ast.JoinedStr):
+                return "dynamic"
+    return None
+
+
+def streamlit_calls(node: ast.AST, name: str) -> list[ast.Call]:
+    calls: list[ast.Call] = []
+    for child in ast.walk(node):
+        if isinstance(child, ast.Call) and isinstance(child.func, ast.Attribute) and child.func.attr == name:
+            calls.append(child)
+    return calls
+
+
+def constant_arg(call: ast.Call, index: int = 0) -> object | None:
+    if len(call.args) <= index:
+        return None
+    arg = call.args[index]
+    if isinstance(arg, ast.Constant):
+        return arg.value
+    return None
+
+
+def test_retrieval_engine_widgets_have_unique_explicit_keys() -> None:
+    module = ast.parse(APP_PATH.read_text(encoding="utf-8"))
+    retrieval_functions = [
+        function_node(module, "render_retrieval_engine"),
+        function_node(module, "render_retrieval_result_card"),
+    ]
+    keys: list[str] = []
+    missing_lines: list[int] = []
+    for retrieval in retrieval_functions:
+        for call in widget_calls(retrieval):
+            key = key_value(call)
+            if key is None:
+                missing_lines.append(call.lineno)
+            elif key != "dynamic":
+                keys.append(key)
+
+    assert missing_lines == []
+    assert len(keys) == len(set(keys))
+    assert all(key.startswith("retrieval_") for key in keys)
+
+
+def test_retrieval_engine_uses_visible_submit_form() -> None:
+    module = ast.parse(APP_PATH.read_text(encoding="utf-8"))
+    retrieval = function_node(module, "render_retrieval_engine")
+    forms = streamlit_calls(retrieval, "form")
+    submit_buttons = streamlit_calls(retrieval, "form_submit_button")
+
+    assert any(constant_arg(form) == "retrieval_form" for form in forms)
+    assert any(constant_arg(button) == "Run Retrieval" for button in submit_buttons)
+
+
+def test_retrieval_execution_depends_on_submitted() -> None:
+    module = ast.parse(APP_PATH.read_text(encoding="utf-8"))
+    retrieval = function_node(module, "render_retrieval_engine")
+    submitted_blocks = [
+        node
+        for node in ast.walk(retrieval)
+        if isinstance(node, ast.If) and isinstance(node.test, ast.Name) and node.test.id == "submitted"
+    ]
+
+    assert submitted_blocks
+    assert any(
+        isinstance(child, ast.Call)
+        and isinstance(child.func, ast.Attribute)
+        and child.func.attr == "retrieve"
+        and isinstance(child.func.value, ast.Name)
+        and child.func.value.id == "retriever"
+        for block in submitted_blocks
+        for child in ast.walk(block)
+    )
+
+
+def test_retrieval_empty_filters_are_normalized_to_none() -> None:
+    module = ast.parse(APP_PATH.read_text(encoding="utf-8"))
+    retrieval = function_node(module, "render_retrieval_engine")
+    retrieval_query_calls = [
+        child
+        for child in ast.walk(retrieval)
+        if isinstance(child, ast.Call) and isinstance(child.func, ast.Name) and child.func.id == "RetrievalQuery"
+    ]
+    assert retrieval_query_calls
+    query_call = retrieval_query_calls[0]
+
+    normalized_keywords = {"document_ids", "section_ids", "chunk_types"}
+    found: set[str] = set()
+    for keyword in query_call.keywords:
+        if keyword.arg not in normalized_keywords:
+            continue
+        assert isinstance(keyword.value, ast.BoolOp)
+        assert isinstance(keyword.value.op, ast.Or)
+        assert any(isinstance(value, ast.Constant) and value.value is None for value in keyword.value.values)
+        found.add(keyword.arg)
+
+    assert found == normalized_keywords
+
+
+def test_retrieval_results_are_stored_and_rendered_outside_form() -> None:
+    module = ast.parse(APP_PATH.read_text(encoding="utf-8"))
+    retrieval = function_node(module, "render_retrieval_engine")
+    forms = [
+        node
+        for node in ast.walk(retrieval)
+        if isinstance(node, ast.With)
+        and any(isinstance(item.context_expr, ast.Call) and constant_arg(item.context_expr) == "retrieval_form" for item in node.items)
+    ]
+    assert forms
+    form = forms[0]
+    assigned_keys = [
+        child.slice.value
+        for child in ast.walk(retrieval)
+        if isinstance(child, ast.Subscript)
+        and isinstance(child.value, ast.Attribute)
+        and child.value.attr == "session_state"
+        and isinstance(child.slice, ast.Constant)
+        and isinstance(child.slice.value, str)
+    ]
+
+    assert "retrieval_last_query" in assigned_keys
+    assert "retrieval_last_result" in assigned_keys
+    assert "retrieval_last_error" in assigned_keys
+
+    render_calls = [
+        child
+        for child in ast.walk(retrieval)
+        if isinstance(child, ast.Call)
+        and isinstance(child.func, ast.Name)
+        and child.func.id in {"render_retrieval_summary", "render_retrieval_results_table", "render_retrieval_result_cards"}
+    ]
+    assert render_calls
+    assert all(call.lineno > (form.end_lineno or form.lineno) for call in render_calls)
+
+
+def test_retrieval_debug_ui_avoids_json_style_dict_dumps() -> None:
+    module = ast.parse(APP_PATH.read_text(encoding="utf-8"))
+    retrieval_functions = [
+        function_node(module, "render_retrieval_engine"),
+        function_node(module, "render_retrieval_summary"),
+        function_node(module, "render_retrieval_results_table"),
+        function_node(module, "render_retrieval_result_cards"),
+        function_node(module, "render_retrieval_result_card"),
+        function_node(module, "render_retrieval_diagnostics"),
+    ]
+    offenders: list[int] = []
+    for retrieval in retrieval_functions:
+        for child in ast.walk(retrieval):
+            if not isinstance(child, ast.Call):
+                continue
+            if not isinstance(child.func, ast.Attribute):
+                continue
+            if child.func.attr not in {"write", "json"}:
+                continue
+            if child.func.attr == "json" or (child.args and isinstance(child.args[0], ast.Dict)):
+                offenders.append(child.lineno)
+
+    assert offenders == []
+
+
+def test_vector_index_widgets_have_explicit_vector_index_keys() -> None:
+    module = ast.parse(APP_PATH.read_text(encoding="utf-8"))
+    vector_index = function_node(module, "render_vector_index")
+    keys: list[str] = []
+    missing_lines: list[int] = []
+    for call in widget_calls(vector_index):
+        key = key_value(call)
+        if key is None:
+            missing_lines.append(call.lineno)
+        elif key != "dynamic":
+            keys.append(key)
+
+    assert missing_lines == []
+    assert len(keys) == len(set(keys))
+    assert all(key.startswith("vector_index_") for key in keys)
+
+
+def test_retrieval_evaluation_widgets_have_explicit_evaluation_keys() -> None:
+    module = ast.parse(APP_PATH.read_text(encoding="utf-8"))
+    evaluation = function_node(module, "render_retrieval_evaluation")
+    keys: list[str] = []
+    missing_lines: list[int] = []
+    for call in widget_calls(evaluation):
+        key = key_value(call)
+        if key is None:
+            missing_lines.append(call.lineno)
+        elif key != "dynamic":
+            keys.append(key)
+
+    assert missing_lines == []
+    assert len(keys) == len(set(keys))
+    assert all(key.startswith("evaluation_") for key in keys)
+
+
+def test_rag_debug_navigation_option_exists() -> None:
+    module = ast.parse(APP_PATH.read_text(encoding="utf-8"))
+    main_node = function_node(module, "main")
+
+    assert any(
+        isinstance(child, ast.Constant) and child.value == "RAG Debug"
+        for child in ast.walk(main_node)
+    )
+
+
+def test_rag_debug_widgets_have_unique_explicit_keys() -> None:
+    module = ast.parse(APP_PATH.read_text(encoding="utf-8"))
+    rag_debug = function_node(module, "render_rag_debug")
+    keys: list[str] = []
+    missing_lines: list[int] = []
+    for call in widget_calls(rag_debug):
+        key = key_value(call)
+        if key is None:
+            missing_lines.append(call.lineno)
+        elif key != "dynamic":
+            keys.append(key)
+
+    assert missing_lines == []
+    assert len(keys) == len(set(keys))
+    assert all(key.startswith("rag_debug_") for key in keys)
+
+
+def test_rag_debug_uses_form_and_visible_submit_button() -> None:
+    module = ast.parse(APP_PATH.read_text(encoding="utf-8"))
+    rag_debug = function_node(module, "render_rag_debug")
+    forms = streamlit_calls(rag_debug, "form")
+    submit_buttons = streamlit_calls(rag_debug, "form_submit_button")
+
+    assert any(constant_arg(form) == "rag_debug_form" for form in forms)
+    assert any(constant_arg(button) == "Run Grounded RAG" for button in submit_buttons)
+
+
+def test_rag_debug_default_values_are_present() -> None:
+    module = ast.parse(APP_PATH.read_text(encoding="utf-8"))
+    rag_debug = function_node(module, "render_rag_debug")
+    expected_defaults = {5, 20, 12000, 1200, 0.0, 0.1, True}
+    found_defaults: set[object] = set()
+    for call in widget_calls(rag_debug):
+        for keyword in call.keywords:
+            if keyword.arg == "value" and isinstance(keyword.value, ast.Constant):
+                found_defaults.add(keyword.value.value)
+
+    assert expected_defaults.issubset(found_defaults)
+
+
+def test_rag_service_run_depends_on_submitted() -> None:
+    module = ast.parse(APP_PATH.read_text(encoding="utf-8"))
+    rag_debug = function_node(module, "render_rag_debug")
+    submitted_blocks = [
+        node
+        for node in ast.walk(rag_debug)
+        if isinstance(node, ast.If) and isinstance(node.test, ast.Name) and node.test.id == "submitted"
+    ]
+
+    assert submitted_blocks
+    assert any(
+        isinstance(child, ast.Call)
+        and isinstance(child.func, ast.Attribute)
+        and child.func.attr == "run"
+        and isinstance(child.func.value, ast.Name)
+        and child.func.value.id == "rag_service"
+        for block in submitted_blocks
+        for child in ast.walk(block)
+    )
+
+
+def test_rag_debug_session_state_keys_are_used() -> None:
+    module = ast.parse(APP_PATH.read_text(encoding="utf-8"))
+    rag_debug = function_node(module, "render_rag_debug")
+    keys = [
+        child.slice.value
+        for child in ast.walk(rag_debug)
+        if isinstance(child, ast.Subscript)
+        and isinstance(child.value, ast.Attribute)
+        and child.value.attr == "session_state"
+        and isinstance(child.slice, ast.Constant)
+        and isinstance(child.slice.value, str)
+    ]
+
+    assert "rag_debug_last_result" in keys
+    assert "rag_debug_last_request" in keys
+    assert "rag_debug_last_error" in keys
+
+
+def test_rag_result_rendering_occurs_outside_form() -> None:
+    module = ast.parse(APP_PATH.read_text(encoding="utf-8"))
+    rag_debug = function_node(module, "render_rag_debug")
+    forms = [
+        node
+        for node in ast.walk(rag_debug)
+        if isinstance(node, ast.With)
+        and any(isinstance(item.context_expr, ast.Call) and constant_arg(item.context_expr) == "rag_debug_form" for item in node.items)
+    ]
+    render_calls = [
+        child
+        for child in ast.walk(rag_debug)
+        if isinstance(child, ast.Call)
+        and isinstance(child.func, ast.Name)
+        and child.func.id == "render_rag_debug_result"
+    ]
+
+    assert forms
+    assert render_calls
+    assert all(call.lineno > (forms[0].end_lineno or forms[0].lineno) for call in render_calls)
+
+
+def test_rag_debug_prompt_inspection_is_collapsed_by_default() -> None:
+    module = ast.parse(APP_PATH.read_text(encoding="utf-8"))
+    prompt_inspection = function_node(module, "render_rag_prompt_inspection")
+    expanders = streamlit_calls(prompt_inspection, "expander")
+    assert expanders
+    assert any(
+        constant_arg(expander) == "Prompt Inspection"
+        and any(
+            keyword.arg == "expanded"
+            and isinstance(keyword.value, ast.Constant)
+            and keyword.value.value is False
+            for keyword in expander.keywords
+        )
+        for expander in expanders
+    )
+
+
+def test_rag_debug_avoids_raw_dictionary_dumps() -> None:
+    module = ast.parse(APP_PATH.read_text(encoding="utf-8"))
+    rag_functions = [
+        function_node(module, "render_rag_debug"),
+        function_node(module, "render_rag_debug_result"),
+        function_node(module, "render_rag_evidence"),
+        function_node(module, "render_rag_diagnostics"),
+        function_node(module, "render_rag_retrieval_results"),
+        function_node(module, "render_rag_excluded_evidence"),
+        function_node(module, "render_rag_prompt_inspection"),
+    ]
+    offenders: list[int] = []
+    for rag_function in rag_functions:
+        for child in ast.walk(rag_function):
+            if not isinstance(child, ast.Call) or not isinstance(child.func, ast.Attribute):
+                continue
+            if child.func.attr == "json" or (child.func.attr == "write" and child.args and isinstance(child.args[0], ast.Dict)):
+                offenders.append(child.lineno)
+
+    assert offenders == []
+
+
+def test_rag_debug_ui_does_not_call_openai_directly() -> None:
+    module = ast.parse(APP_PATH.read_text(encoding="utf-8"))
+    calls = [
+        child
+        for child in ast.walk(module)
+        if isinstance(child, ast.Call)
+        and (
+            (isinstance(child.func, ast.Name) and child.func.id == "OpenAI")
+            or (
+                isinstance(child.func, ast.Attribute)
+                and isinstance(child.func.value, ast.Name)
+                and child.func.value.id == "OpenAI"
+            )
+        )
+    ]
+
+    assert calls == []
+
+
+def test_streamlit_source_contains_no_deprecated_use_container_width() -> None:
+    source = APP_PATH.read_text(encoding="utf-8")
+
+    assert "use_container_width" not in source
+
+
+def test_streamlit_source_contains_no_common_chinese_mojibake() -> None:
+    source = APP_PATH.read_text(encoding="utf-8")
+    mojibake_markers = ("Ã¨", "Ã¥", "Ã¦", "Ã§", "èƒ", "å‰", "æ–", "ç›")
+
+    assert not any(marker in source for marker in mojibake_markers)
+
+
+def test_document_upload_uploader_accepts_multiple_pdfs_with_key() -> None:
+    module = ast.parse(APP_PATH.read_text(encoding="utf-8"))
+    upload = function_node(module, "render_document_import")
+    uploaders = streamlit_calls(upload, "file_uploader")
+
+    assert uploaders
+    uploader = uploaders[0]
+    assert constant_arg(uploader) == "Select one or more PDF files"
+    assert key_value(uploader) == "document_upload_files"
+    assert any(
+        keyword.arg == "accept_multiple_files"
+        and isinstance(keyword.value, ast.Constant)
+        and keyword.value.value is True
+        for keyword in uploader.keywords
+    )
+    assert any(
+        keyword.arg == "type"
+        and isinstance(keyword.value, ast.List)
+        and [item.value for item in keyword.value.elts if isinstance(item, ast.Constant)] == ["pdf"]
+        for keyword in uploader.keywords
+    )
+
+
+def test_document_upload_import_is_gated_by_explicit_button() -> None:
+    module = ast.parse(APP_PATH.read_text(encoding="utf-8"))
+    upload = function_node(module, "render_document_import")
+    submitted_blocks = [
+        node
+        for node in ast.walk(upload)
+        if isinstance(node, ast.If)
+        and isinstance(node.test, ast.Call)
+        and isinstance(node.test.func, ast.Attribute)
+        and node.test.func.attr == "button"
+        and constant_arg(node.test) == "Import Documents"
+    ]
+
+    assert submitted_blocks
+    assert key_value(submitted_blocks[0].test) == "document_upload_import_button"
+    assert any(
+        isinstance(child, ast.Call)
+        and isinstance(child.func, ast.Attribute)
+        and child.func.attr == "import_batch"
+        for child in ast.walk(submitted_blocks[0])
+    )
+
+
+def test_existing_document_library_sync_control_still_exists() -> None:
+    module = ast.parse(APP_PATH.read_text(encoding="utf-8"))
+    document_library = function_node(module, "render_document_library")
+    buttons = streamlit_calls(document_library, "button")
+
+    assert any(constant_arg(button) == "Synchronize Document Library" for button in buttons)
+
+
+def test_document_lifecycle_controls_have_stable_document_keys() -> None:
+    module = ast.parse(APP_PATH.read_text(encoding="utf-8"))
+    lifecycle_controls = function_node(module, "render_document_lifecycle_controls")
+    missing_lines: list[int] = []
+    keys: list[str] = []
+
+    for call in widget_calls(lifecycle_controls):
+        key = key_value(call)
+        if key is None:
+            missing_lines.append(call.lineno)
+        elif key != "dynamic":
+            keys.append(key)
+
+    assert missing_lines == []
+    assert len(keys) == len(set(keys))
+    assert all(key.startswith("document_lifecycle_") for key in keys)
+
+
+def test_delete_uploaded_document_requires_explicit_confirmation() -> None:
+    source = APP_PATH.read_text(encoding="utf-8")
+    module = ast.parse(source)
+    lifecycle_controls = function_node(module, "render_document_lifecycle_controls")
+    lifecycle_source = ast.get_source_segment(source, lifecycle_controls)
+
+    assert lifecycle_source is not None
+    assert "I understand this will permanently delete the uploaded PDF." in lifecycle_source
+    assert "disabled=not confirm" in lifecycle_source
+    assert "Delete Uploaded Document" in lifecycle_source
+
+
+def test_delete_success_synchronizes_library_once_inside_button_flow() -> None:
+    source = APP_PATH.read_text(encoding="utf-8")
+    module = ast.parse(source)
+    lifecycle_controls = function_node(module, "render_document_lifecycle_controls")
+    lifecycle_source = ast.get_source_segment(source, lifecycle_controls)
+
+    assert lifecycle_source is not None
+    assert lifecycle_source.count("document_service.synchronize()") == 1
+    assert "if st.button(" in lifecycle_source
+    assert "lifecycle_service.delete_uploaded_document(document)" in lifecycle_source
+
+
+def test_non_uploaded_delete_restriction_message_exists() -> None:
+    source = APP_PATH.read_text(encoding="utf-8")
+
+    assert "Only documents imported through the upload interface can be deleted here." in source
+
+
+def test_index_status_indicator_is_shown_on_document_library_and_vector_index() -> None:
+    module = ast.parse(APP_PATH.read_text(encoding="utf-8"))
+    document_library = function_node(module, "render_document_library")
+    vector_index = function_node(module, "render_vector_index")
+
+    assert any(
+        isinstance(child, ast.Call)
+        and isinstance(child.func, ast.Name)
+        and child.func.id == "render_index_status_indicator"
+        for child in ast.walk(document_library)
+    )
+    assert any(
+        isinstance(child, ast.Call)
+        and isinstance(child.func, ast.Name)
+        and child.func.id == "render_index_status_indicator"
+        for child in ast.walk(vector_index)
+    )
+
+
+def test_upload_success_marks_index_stale_once_per_batch() -> None:
+    module = ast.parse(APP_PATH.read_text(encoding="utf-8"))
+    upload = function_node(module, "render_document_import")
+    stale_calls = [
+        child
+        for child in ast.walk(upload)
+        if isinstance(child, ast.Call)
+        and isinstance(child.func, ast.Attribute)
+        and child.func.attr == "mark_index_stale"
+    ]
+
+    assert len(stale_calls) == 1
+    assert constant_arg(stale_calls[0]) == "documents_uploaded"
+
+
+def test_manual_sync_marks_stale_only_when_library_changed() -> None:
+    source = APP_PATH.read_text(encoding="utf-8")
+    module = ast.parse(source)
+    document_library = function_node(module, "render_document_library")
+    library_source = ast.get_source_segment(source, document_library)
+
+    assert library_source is not None
+    assert "summary.added > 0 or summary.changed > 0 or summary.missing > 0" in library_source
+    assert 'mark_index_stale("library_synchronized_with_changes")' in library_source
+
+
+def test_vector_index_successful_build_marks_fresh() -> None:
+    source = APP_PATH.read_text(encoding="utf-8")
+    module = ast.parse(source)
+    vector_index = function_node(module, "render_vector_index")
+    vector_source = ast.get_source_segment(source, vector_index)
+
+    assert vector_source is not None
+    assert "if summary.failed == 0:" in vector_source
+    assert "index_state_service.mark_index_fresh()" in vector_source
