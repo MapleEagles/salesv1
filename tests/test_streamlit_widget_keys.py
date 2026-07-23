@@ -429,6 +429,11 @@ def test_customer_projects_widgets_have_explicit_keys() -> None:
         function_node(module, "render_project_notes_controls"),
         function_node(module, "render_project_action_controls"),
         function_node(module, "render_project_export_controls"),
+        function_node(module, "render_customer_communication_drafts"),
+        function_node(module, "render_communication_generation_controls"),
+        function_node(module, "render_manual_communication_draft_controls"),
+        function_node(module, "render_existing_communication_draft_controls"),
+        function_node(module, "render_communication_draft_actions"),
     ]
     keys: list[str] = []
     missing_lines: list[int] = []
@@ -494,6 +499,41 @@ def test_customer_project_export_controls_exist_and_are_local_only() -> None:
     assert "comparison_service.run(" not in export_source
     assert ".retrieve(" not in export_source
     assert "OpenAI(" not in export_source
+
+
+def test_customer_communication_drafts_ui_exists_and_is_explicit() -> None:
+    source = APP_PATH.read_text(encoding="utf-8")
+    module = ast.parse(source)
+    workspace_source = ast.get_source_segment(source, function_node(module, "render_customer_communication_drafts"))
+    generation_source = ast.get_source_segment(source, function_node(module, "render_communication_generation_controls"))
+    manual_source = ast.get_source_segment(source, function_node(module, "render_manual_communication_draft_controls"))
+
+    assert workspace_source is not None
+    assert generation_source is not None
+    assert manual_source is not None
+    assert "Customer Communication Drafts" in workspace_source
+    assert "Context to be used" in generation_source
+    assert "Generate Draft" in generation_source
+    assert "Create Manual Draft" in manual_source
+    assert "customer_projects_communication_last_generated_" in workspace_source
+    assert "customer_projects_communication_last_generated_" in generation_source
+    assert "communication_service.generate_draft(" in generation_source
+    assert "rag_service.run(" not in generation_source
+    assert ".retrieve(" not in generation_source
+    assert "OpenAI(" not in generation_source
+
+
+def test_customer_communication_draft_exports_and_delete_confirmation_exist() -> None:
+    source = APP_PATH.read_text(encoding="utf-8")
+    module = ast.parse(source)
+    actions_source = ast.get_source_segment(source, function_node(module, "render_communication_draft_actions"))
+
+    assert actions_source is not None
+    assert "Download Draft TXT" in actions_source
+    assert "Download Draft DOCX" in actions_source
+    assert "Include evidence appendix in draft exports" in actions_source
+    assert "I understand this deletes only this draft" in actions_source
+    assert "disabled=not confirm" in actions_source
 
 
 def test_product_comparison_widgets_and_session_keys_exist() -> None:

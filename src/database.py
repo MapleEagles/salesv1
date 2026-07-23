@@ -238,6 +238,29 @@ ON project_comparisons(project_id, message_id)
 WHERE message_id IS NOT NULL;
 """
 
+CUSTOMER_COMMUNICATION_DRAFTS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS customer_communication_drafts (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL,
+    draft_type TEXT NOT NULL,
+    title TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    body TEXT NOT NULL,
+    language TEXT NOT NULL,
+    tone TEXT NOT NULL,
+    status TEXT NOT NULL,
+    generation_mode TEXT NOT NULL,
+    source_metadata_json TEXT,
+    context_metadata_json TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY(project_id) REFERENCES customer_projects(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_customer_communication_drafts_project
+ON customer_communication_drafts(project_id, updated_at DESC, created_at DESC, id DESC);
+"""
+
 
 MIGRATIONS: tuple[tuple[str, str], ...] = (
     ("0001_create_documents", DOCUMENTS_SCHEMA),
@@ -247,6 +270,7 @@ MIGRATIONS: tuple[tuple[str, str], ...] = (
     ("0005_create_index_state", INDEX_STATE_SCHEMA),
     ("0006_create_chat_history", CHAT_HISTORY_SCHEMA),
     ("0007_create_customer_projects", CUSTOMER_PROJECTS_SCHEMA),
+    ("0008_create_customer_communication_drafts", CUSTOMER_COMMUNICATION_DRAFTS_SCHEMA),
 )
 
 

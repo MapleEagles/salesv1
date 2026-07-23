@@ -66,6 +66,23 @@ from src.customers.export import (
     CustomerProjectExportOptions,
     CustomerProjectExportService,
 )
+from src.customers.communications import (
+    CommunicationContextOptions,
+    CommunicationDraftGenerationRequest,
+    CommunicationDraftRepository,
+    CommunicationDraftService,
+    CommunicationDraftStatus,
+    CommunicationGenerationMode,
+    CommunicationLanguage,
+    CommunicationRequestBuilder,
+    CommunicationTone,
+    draft_type_catalog,
+    export_draft_docx,
+    export_draft_txt,
+)
+from src.customers.communications.models import STATUS_LABELS as COMMUNICATION_STATUS_LABELS
+from src.customers.communications.presentation import draft_rows
+from src.customers.communications.service import CommunicationDraftServiceError, CommunicationDraftValidationError, draft_sources, language_labels, tone_labels
 from src.documents.lifecycle_service import DocumentLifecycleResult, DocumentLifecycleService
 from src.documents.upload_service import DocumentUploadService, UploadBatchResult, UploadCandidate
 from src.embedding.embedding_service import EmbeddingService
@@ -1434,6 +1451,7 @@ def render_customer_projects_workspace(
     project_service: CustomerProjectService,
     chat_service: ChatService,
     export_service: CustomerProjectExportService,
+    communication_service: CommunicationDraftService,
 ) -> None:
     st.header("Customer Projects")
     st.caption("Local customer application workspace. This page stores project context and links to existing conversations or comparisons without running RAG automatically.")
@@ -1494,8 +1512,8 @@ def render_customer_projects_workspace(
         st.error(clean_ui_error(exc))
         return
 
-    overview_tab, profile_tab, links_tab, notes_tab, actions_tab, summary_tab = st.tabs(
-        ["Overview", "Application Profile", "Links", "Notes", "Action Items", "Summary"]
+    overview_tab, profile_tab, links_tab, notes_tab, actions_tab, drafts_tab, summary_tab = st.tabs(
+        ["Overview", "Application Profile", "Links", "Notes", "Action Items", "Communication Drafts", "Summary"]
     )
     with overview_tab:
         render_project_overview_controls(project_service, selected_project)
@@ -1507,6 +1525,8 @@ def render_customer_projects_workspace(
         render_project_notes_controls(project_service, selected_project.id, summary.notes)
     with actions_tab:
         render_project_action_controls(project_service, selected_project.id, summary.action_items)
+    with drafts_tab:
+        render_customer_communication_drafts(communication_service, chat_service, selected_project.id, summary)
     with summary_tab:
         st.markdown(deterministic_summary_markdown(summary))
         render_project_export_controls(export_service, selected_project.id)
@@ -1920,6 +1940,300 @@ def render_project_export_controls(export_service: CustomerProjectExportService,
         key=f"customer_projects_download_actions_csv_{project_id}",
         width="stretch",
     )
+
+
+def render_customer_communication_drafts(
+    communication_service: CommunicationDraftService,
+    chat_service: ChatService,
+    project_id: str,
+    summary,
+) -> None:
+    st.subheader("Customer Communication Drafts")
+    st.caption("Generate editable grounded drafts only after an explicit click. No email is sent from this workspace.")
+    st.session_state.setdefault(f"customer_projects_communication_in_progress_{project_id}", False)
+    st.session_state.setdefault(f"customer_projects_communication_last_generated_{project_id}", None)
+    render_communication_generation_controls(communication_service, project_id, summary)
+    render_manual_communication_draft_controls(communication_service, project_id)
+    drafts = communication_service.list_drafts(project_id)
+    if drafts:
+        st.dataframe(draft_rows(drafts), width="stretch", hide_index=True)
+        render_existing_communication_draft_controls(communication_service, project_id, drafts, summary)
+    else:
+        st.info("No communication drafts have been saved for this project.")
+
+
+def render_communication_generation_controls(
+    communication_service: CommunicationDraftService,
+    project_id: str,
+    summary,
+) -> None:
+    draft_types = {draft_type.display_name: draft_type for draft_type in draft_type_catalog()}
+    language_options_map = language_labels()
+    tone_options_map = tone_labels()
+    conversation_options = {
+        f"{link.title or 'Unavailable conversation'} ({link.conversation_id[-6:]})": link.conversation_id
+        for link in summary.conversations
+        if not link.missing_reference
+    }
+    comparison_options = {
+        f"{link.title} ({link.created_at[:19]})": f"{link.title}|{link.created_at}"
+        for link in summary.comparisons
+        if not link.malformed_metadata
+    }
+    with st.form(f"customer_projects_communication_generate_form_{project_id}", clear_on_submit=False):
+        selected_type_label = st.selectbox("Draft type", list(draft_types), key=f"customer_projects_communication_draft_type_{project_id}")
+        selected_type = draft_types[selected_type_label]
+        tone_labels_map = list(tone_options_map)
+        default_tone_label = next(label for label, value in tone_options_map.items() if value == selected_type.default_tone)
+        tone_label = st.selectbox(
+            "Tone",
+            tone_labels_map,
+            index=tone_labels_map.index(default_tone_label),
+            key=f"customer_projects_communication_tone_{project_id}",
+        )
+        language_label = st.selectbox("Language", list(language_options_map), key=f"customer_projects_communication_language_{project_id}")
+        col1, col2 = st.columns(2)
+        include_customer_name = col1.checkbox("Include customer name", value=True, key=f"customer_projects_communication_include_customer_name_{project_id}")
+        include_company = col2.checkbox("Include company", value=True, key=f"customer_projects_communication_include_company_{project_id}")
+        include_profile = col1.checkbox("Include application profile", value=True, key=f"customer_projects_communication_include_profile_{project_id}")
+        include_requirements = col2.checkbox("Include customer requirements", value=True, key=f"customer_projects_communication_include_requirements_{project_id}")
+        include_risks = col1.checkbox("Include technical risks", value=False, key=f"customer_projects_communication_include_risks_{project_id}")
+        include_questions = col2.checkbox("Include open questions", value=True, key=f"customer_projects_communication_include_questions_{project_id}")
+        include_decisions = col1.checkbox("Include decisions", value=True, key=f"customer_projects_communication_include_decisions_{project_id}")
+        include_actions = col2.checkbox("Include action items", value=True, key=f"customer_projects_communication_include_actions_{project_id}")
+        include_internal_notes = st.checkbox("Include internal notes", value=False, key=f"customer_projects_communication_include_internal_notes_{project_id}")
+        if include_internal_notes:
+            st.warning("Internal notes may not be customer-safe. Review the context preview carefully before generation.")
+        selected_conversations = st.multiselect(
+            "Linked conversations to summarize",
+            list(conversation_options),
+            key=f"customer_projects_communication_selected_conversations_{project_id}",
+        )
+        selected_comparisons = st.multiselect(
+            "Linked comparisons to summarize",
+            list(comparison_options),
+            key=f"customer_projects_communication_selected_comparisons_{project_id}",
+        )
+        additional_notes = st.text_area("Additional user notes", height=90, key=f"customer_projects_communication_additional_notes_{project_id}")
+        options = CommunicationContextOptions(
+            include_customer_name=include_customer_name,
+            include_company=include_company,
+            include_application_profile=include_profile,
+            include_customer_requirements=include_requirements,
+            include_technical_risks=include_risks,
+            include_open_questions=include_questions,
+            include_decisions=include_decisions,
+            include_action_items=include_actions,
+            include_internal_notes=include_internal_notes,
+            selected_conversation_ids=tuple(conversation_options[label] for label in selected_conversations),
+            selected_comparison_keys=tuple(comparison_options[label] for label in selected_comparisons),
+            additional_user_notes=additional_notes,
+        )
+        try:
+            context_preview = communication_service.preview_context(project_id, options)
+            st.text_area(
+                "Context to be used",
+                value=context_preview.visible_context,
+                height=220,
+                disabled=True,
+                key=f"customer_projects_communication_context_preview_{project_id}",
+            )
+        except (CommunicationDraftValidationError, CommunicationDraftServiceError, RuntimeError, ValueError) as exc:
+            st.warning(clean_ui_error(exc))
+            context_preview = None
+        submitted = st.form_submit_button(
+            "Generate Draft",
+            type="primary",
+            width="stretch",
+            key=f"customer_projects_communication_generate_button_{project_id}",
+            disabled=bool(st.session_state[f"customer_projects_communication_in_progress_{project_id}"]) or context_preview is None,
+        )
+    if submitted:
+        st.session_state[f"customer_projects_communication_in_progress_{project_id}"] = True
+        try:
+            request = CommunicationDraftGenerationRequest(
+                project_id=project_id,
+                draft_type=selected_type.id,
+                language=language_options_map[language_label],
+                tone=tone_options_map[tone_label],
+                context_options=options,
+            )
+            with st.spinner("Generating grounded customer communication draft..."):
+                draft = communication_service.generate_draft(request)
+            st.session_state[f"customer_projects_communication_last_generated_{project_id}"] = draft.id
+            st.session_state[f"customer_projects_communication_selected_draft_{project_id}"] = draft.id
+            st.success("Draft generated and saved.")
+            st.rerun()
+        except (CommunicationDraftServiceError, CommunicationDraftValidationError, RuntimeError, ValueError) as exc:
+            st.error(clean_ui_error(exc))
+        finally:
+            st.session_state[f"customer_projects_communication_in_progress_{project_id}"] = False
+
+
+def render_manual_communication_draft_controls(communication_service: CommunicationDraftService, project_id: str) -> None:
+    with st.expander("Create manual draft", expanded=False):
+        draft_types = {draft_type.display_name: draft_type for draft_type in draft_type_catalog()}
+        language_options_map = language_labels()
+        tone_options_map = tone_labels()
+        with st.form(f"customer_projects_communication_manual_form_{project_id}", clear_on_submit=True):
+            title = st.text_input("Manual draft title", key=f"customer_projects_communication_manual_title_{project_id}")
+            subject = st.text_input("Manual subject", key=f"customer_projects_communication_manual_subject_{project_id}")
+            body = st.text_area("Manual body", height=180, key=f"customer_projects_communication_manual_body_{project_id}")
+            draft_type_label = st.selectbox("Manual draft type", list(draft_types), key=f"customer_projects_communication_manual_type_{project_id}")
+            language_label = st.selectbox("Manual language", list(language_options_map), key=f"customer_projects_communication_manual_language_{project_id}")
+            tone_label = st.selectbox("Manual tone", list(tone_options_map), key=f"customer_projects_communication_manual_tone_{project_id}")
+            submitted = st.form_submit_button("Create Manual Draft", width="stretch", key=f"customer_projects_communication_manual_button_{project_id}")
+        if submitted:
+            try:
+                draft = communication_service.create_manual_draft(
+                    project_id=project_id,
+                    draft_type=draft_types[draft_type_label].id,
+                    title=title,
+                    subject=subject,
+                    body=body,
+                    language=language_options_map[language_label],
+                    tone=tone_options_map[tone_label],
+                )
+                st.session_state[f"customer_projects_communication_selected_draft_{project_id}"] = draft.id
+                st.success("Manual draft saved.")
+                st.rerun()
+            except (CommunicationDraftServiceError, CommunicationDraftValidationError, RuntimeError, ValueError) as exc:
+                st.warning(clean_ui_error(exc))
+
+
+def render_existing_communication_draft_controls(
+    communication_service: CommunicationDraftService,
+    project_id: str,
+    drafts,
+    summary,
+) -> None:
+    labels = {f"{draft.title} ({draft.updated_at[:19]}, {draft.id[-6:]})": draft.id for draft in drafts}
+    selected_id = st.selectbox(
+        "Open communication draft",
+        list(labels),
+        key=f"customer_projects_communication_draft_selector_{project_id}",
+    )
+    draft = communication_service.get_draft(labels[selected_id])
+    if draft is None:
+        st.warning("Selected draft is no longer available.")
+        return
+    status_options = {label: value for value, label in COMMUNICATION_STATUS_LABELS.items()}
+    language_options_map = language_labels()
+    tone_options_map = tone_labels()
+    with st.form(f"customer_projects_communication_edit_form_{draft.id}", clear_on_submit=False):
+        title = st.text_input("Draft title", value=draft.title, key=f"customer_projects_communication_edit_title_{draft.id}")
+        subject = st.text_input("Draft subject", value=draft.subject, key=f"customer_projects_communication_edit_subject_{draft.id}")
+        body = st.text_area("Draft body", value=draft.body, height=260, key=f"customer_projects_communication_edit_body_{draft.id}")
+        status_label = st.selectbox(
+            "Draft status",
+            list(status_options),
+            index=list(status_options.values()).index(draft.status),
+            key=f"customer_projects_communication_edit_status_{draft.id}",
+        )
+        language_label = st.selectbox(
+            "Edit language",
+            list(language_options_map),
+            index=list(language_options_map.values()).index(draft.language),
+            key=f"customer_projects_communication_edit_language_{draft.id}",
+        )
+        tone_label = st.selectbox(
+            "Edit tone",
+            list(tone_options_map),
+            index=list(tone_options_map.values()).index(draft.tone),
+            key=f"customer_projects_communication_edit_tone_{draft.id}",
+        )
+        saved = st.form_submit_button("Save Draft Changes", width="stretch", key=f"customer_projects_communication_save_button_{draft.id}")
+    if saved:
+        try:
+            communication_service.update_draft(
+                draft.id,
+                title=title,
+                subject=subject,
+                body=body,
+                language=language_options_map[language_label],
+                tone=tone_options_map[tone_label],
+                status=status_options[status_label],
+            )
+            st.success("Draft saved.")
+            st.rerun()
+        except (CommunicationDraftServiceError, CommunicationDraftValidationError, RuntimeError, ValueError) as exc:
+            st.warning(clean_ui_error(exc))
+
+    st.text_area(
+        "Copy-ready plain text",
+        value=f"Subject: {draft.subject}\n\n{draft.body}",
+        height=180,
+        key=f"customer_projects_communication_copy_ready_{draft.id}",
+    )
+    render_communication_evidence_panel(draft)
+    render_communication_draft_actions(communication_service, draft, summary)
+
+
+def render_communication_evidence_panel(draft) -> None:
+    sources = draft_sources(draft)
+    with st.expander("Evidence panel", expanded=draft.generation_mode != CommunicationGenerationMode.MANUAL):
+        if not sources:
+            st.info("No persisted source metadata is attached to this draft.")
+            return
+        st.dataframe(
+            [
+                {
+                    "Citation": source.citation_marker,
+                    "Source": source.source_title,
+                    "Pages": source.pages,
+                    "Section": source.section,
+                    "Evidence status": source.evidence_status,
+                    "Excerpt": source.excerpt,
+                }
+                for source in sources
+            ],
+            width="stretch",
+            hide_index=True,
+        )
+
+
+def render_communication_draft_actions(communication_service: CommunicationDraftService, draft, summary) -> None:
+    include_evidence = st.checkbox(
+        "Include evidence appendix in draft exports",
+        value=False,
+        key=f"customer_projects_communication_export_include_evidence_{draft.id}",
+    )
+    txt_file = export_draft_txt(draft, summary.customer, summary.project, include_evidence=include_evidence)
+    docx_file = export_draft_docx(draft, summary.customer, summary.project, include_evidence=include_evidence)
+    col1, col2, col3, col4 = st.columns(4)
+    col1.download_button(
+        "Download Draft TXT",
+        data=txt_file.content,
+        file_name=txt_file.filename,
+        mime=txt_file.mime_type,
+        key=f"customer_projects_communication_download_txt_{draft.id}",
+        width="stretch",
+    )
+    col2.download_button(
+        "Download Draft DOCX",
+        data=docx_file.content,
+        file_name=docx_file.filename,
+        mime=docx_file.mime_type,
+        key=f"customer_projects_communication_download_docx_{draft.id}",
+        width="stretch",
+    )
+    if col3.button("Duplicate Draft", key=f"customer_projects_communication_duplicate_button_{draft.id}"):
+        communication_service.duplicate_draft(draft.id)
+        st.success("Draft duplicated.")
+        st.rerun()
+    if col4.button("Archive Draft", key=f"customer_projects_communication_archive_button_{draft.id}"):
+        communication_service.archive_draft(draft.id)
+        st.success("Draft archived.")
+        st.rerun()
+    with st.expander("Delete communication draft", expanded=False):
+        confirm = st.checkbox(
+            "I understand this deletes only this draft and does not delete the project, chats, comparisons, sources, or documents.",
+            key=f"customer_projects_communication_delete_confirm_{draft.id}",
+        )
+        if st.button("Delete Communication Draft", key=f"customer_projects_communication_delete_button_{draft.id}", disabled=not confirm):
+            communication_service.delete_draft(draft.id)
+            st.success("Draft deleted.")
+            st.rerun()
 
 
 def render_chat_workspace(
@@ -2965,6 +3279,12 @@ def main() -> None:
         config=vector_index_config,
     )
     rag_service = RAGService(retriever=retriever)
+    communication_request_builder = CommunicationRequestBuilder(customer_project_service, chat_service)
+    communication_draft_service = CommunicationDraftService(
+        CommunicationDraftRepository(database_path),
+        communication_request_builder,
+        rag_service,
+    )
     comparison_service = ComparisonService(rag_service)
     document_service.initialize()
     structure_service.initialize()
@@ -2972,6 +3292,7 @@ def main() -> None:
     embedding_service.initialize()
     chat_service.initialize()
     customer_project_service.initialize()
+    communication_draft_service.initialize()
 
     st.title("胶粘剂工程师智能体")
     st.subheader("当前阶段：本地文档管理与 PDF 解析元数据")
@@ -3033,7 +3354,7 @@ def main() -> None:
     elif page == "Product Comparison":
         render_product_comparison_workspace(comparison_service, chat_service, index_service, index_state_service, settings, settings.openai_generation_model)
     elif page == "Customer Projects":
-        render_customer_projects_workspace(customer_project_service, chat_service, customer_project_export_service)
+        render_customer_projects_workspace(customer_project_service, chat_service, customer_project_export_service, communication_draft_service)
     elif page == "RAG Debug":
         render_rag_debug(rag_service, settings.openai_generation_model)
 
