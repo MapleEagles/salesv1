@@ -59,6 +59,13 @@ from src.customers.service import (
     note_type_labels,
     project_status_labels,
 )
+from src.customers.export import (
+    CustomerProjectExportError,
+    CustomerProjectExportFile,
+    CustomerProjectExportFormat,
+    CustomerProjectExportOptions,
+    CustomerProjectExportService,
+)
 from src.documents.lifecycle_service import DocumentLifecycleResult, DocumentLifecycleService
 from src.documents.upload_service import DocumentUploadService, UploadBatchResult, UploadCandidate
 from src.embedding.embedding_service import EmbeddingService
@@ -1426,6 +1433,7 @@ def clean_ui_error(exc: BaseException) -> str:
 def render_customer_projects_workspace(
     project_service: CustomerProjectService,
     chat_service: ChatService,
+    export_service: CustomerProjectExportService,
 ) -> None:
     st.header("Customer Projects")
     st.caption("Local customer application workspace. This page stores project context and links to existing conversations or comparisons without running RAG automatically.")
@@ -1501,6 +1509,7 @@ def render_customer_projects_workspace(
         render_project_action_controls(project_service, selected_project.id, summary.action_items)
     with summary_tab:
         st.markdown(deterministic_summary_markdown(summary))
+        render_project_export_controls(export_service, selected_project.id)
 
 
 def render_customer_create_form(project_service: CustomerProjectService) -> None:
@@ -1832,6 +1841,85 @@ def render_project_action_controls(project_service: CustomerProjectService, proj
                 project_service.delete_action_item(item.id)
                 st.session_state["customer_projects_last_notice"] = "Action item deleted."
                 st.rerun()
+
+
+def render_project_export_controls(export_service: CustomerProjectExportService, project_id: str) -> None:
+    st.subheader("Export Project Report")
+    include_contact_details = st.checkbox(
+        "Include contact details",
+        value=False,
+        key=f"customer_projects_export_include_contact_details_{project_id}",
+    )
+    include_transcripts = st.checkbox(
+        "Include full linked conversation transcripts",
+        value=False,
+        key=f"customer_projects_export_include_transcripts_{project_id}",
+    )
+    cache_key = f"customer_projects_export_files_{project_id}"
+    options_key = f"customer_projects_export_options_{project_id}"
+    options = CustomerProjectExportOptions(
+        include_contact_details=include_contact_details,
+        include_full_conversation_transcripts=include_transcripts,
+    )
+    if st.button(
+        "Prepare Project Export Files",
+        type="primary",
+        width="stretch",
+        key=f"customer_projects_prepare_export_button_{project_id}",
+    ):
+        try:
+            report = export_service.build_exportable(project_id, options)
+            files = {
+                CustomerProjectExportFormat.DOCX: export_service.export(report, CustomerProjectExportFormat.DOCX),
+                CustomerProjectExportFormat.PDF: export_service.export(report, CustomerProjectExportFormat.PDF),
+                CustomerProjectExportFormat.ACTIONS_CSV: export_service.export(report, CustomerProjectExportFormat.ACTIONS_CSV),
+            }
+            st.session_state[cache_key] = files
+            st.session_state[options_key] = options
+            st.success("Project export files are ready.")
+        except (CustomerProjectExportError, CustomerProjectServiceError, RuntimeError, ValueError) as exc:
+            st.session_state[cache_key] = None
+            st.error(clean_ui_error(exc))
+
+    files = st.session_state.get(cache_key)
+    prepared_options = st.session_state.get(options_key)
+    if not isinstance(files, dict):
+        st.caption("Prepare export files to enable downloads. Contact details and full transcripts are excluded by default.")
+        return
+    if prepared_options != options:
+        st.info("Export options changed. Prepare project export files again before downloading.")
+        return
+    docx_file = files.get(CustomerProjectExportFormat.DOCX)
+    pdf_file = files.get(CustomerProjectExportFormat.PDF)
+    csv_file = files.get(CustomerProjectExportFormat.ACTIONS_CSV)
+    if not all(isinstance(file, CustomerProjectExportFile) for file in (docx_file, pdf_file, csv_file)):
+        st.warning("Prepared export files are not available.")
+        return
+    col1, col2, col3 = st.columns(3)
+    col1.download_button(
+        "Download DOCX",
+        data=docx_file.content,
+        file_name=docx_file.filename,
+        mime=docx_file.mime_type,
+        key=f"customer_projects_download_docx_{project_id}",
+        width="stretch",
+    )
+    col2.download_button(
+        "Download PDF",
+        data=pdf_file.content,
+        file_name=pdf_file.filename,
+        mime=pdf_file.mime_type,
+        key=f"customer_projects_download_pdf_{project_id}",
+        width="stretch",
+    )
+    col3.download_button(
+        "Download Action Items CSV",
+        data=csv_file.content,
+        file_name=csv_file.filename,
+        mime=csv_file.mime_type,
+        key=f"customer_projects_download_actions_csv_{project_id}",
+        width="stretch",
+    )
 
 
 def render_chat_workspace(
@@ -2868,6 +2956,7 @@ def main() -> None:
     )
     chat_service = ChatService(ChatRepository(database_path))
     customer_project_service = CustomerProjectService(CustomerRepository(database_path), chat_service)
+    customer_project_export_service = CustomerProjectExportService(customer_project_service, chat_service)
     retriever = Retriever(
         database_path=database_path,
         embedding_provider=embedding_service.provider,
@@ -2944,7 +3033,7 @@ def main() -> None:
     elif page == "Product Comparison":
         render_product_comparison_workspace(comparison_service, chat_service, index_service, index_state_service, settings, settings.openai_generation_model)
     elif page == "Customer Projects":
-        render_customer_projects_workspace(customer_project_service, chat_service)
+        render_customer_projects_workspace(customer_project_service, chat_service, customer_project_export_service)
     elif page == "RAG Debug":
         render_rag_debug(rag_service, settings.openai_generation_model)
 

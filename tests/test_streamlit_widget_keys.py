@@ -428,6 +428,7 @@ def test_customer_projects_widgets_have_explicit_keys() -> None:
         function_node(module, "render_project_link_controls"),
         function_node(module, "render_project_notes_controls"),
         function_node(module, "render_project_action_controls"),
+        function_node(module, "render_project_export_controls"),
     ]
     keys: list[str] = []
     missing_lines: list[int] = []
@@ -475,6 +476,24 @@ def test_customer_projects_ui_does_not_directly_call_sql_openai_rag_or_compariso
     assert "rag_service.run(" not in combined
     assert "comparison_service.run(" not in combined
     assert "Compare Products" not in combined
+
+
+def test_customer_project_export_controls_exist_and_are_local_only() -> None:
+    source = APP_PATH.read_text(encoding="utf-8")
+    module = ast.parse(source)
+    export_source = ast.get_source_segment(source, function_node(module, "render_project_export_controls"))
+
+    assert export_source is not None
+    assert "Export Project Report" in export_source
+    assert "Include contact details" in export_source
+    assert "Include full linked conversation transcripts" in export_source
+    assert "Download DOCX" in export_source
+    assert "Download PDF" in export_source
+    assert "Download Action Items CSV" in export_source
+    assert "rag_service.run(" not in export_source
+    assert "comparison_service.run(" not in export_source
+    assert ".retrieve(" not in export_source
+    assert "OpenAI(" not in export_source
 
 
 def test_product_comparison_widgets_and_session_keys_exist() -> None:
