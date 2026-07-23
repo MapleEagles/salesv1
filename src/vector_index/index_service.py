@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import sqlite3
+from collections.abc import Sequence
 from pathlib import Path
 
 from src.database import connect_database, initialize_database
@@ -41,6 +42,9 @@ class IndexService:
 
     def index_all_documents(self) -> VectorIndexBuildSummary:
         return self._index_embeddings(self._embedding_rows(), delete_orphans=True)
+
+    def index_documents(self, document_ids: Sequence[str]) -> VectorIndexBuildSummary:
+        return self._index_embeddings(self._embedding_rows(document_ids=document_ids), delete_orphans=True)
 
     def rebuild_stale(self) -> VectorIndexBuildSummary:
         return self._index_embeddings(self._embedding_rows(), delete_orphans=True, stale_only=True)
@@ -96,6 +100,15 @@ class IndexService:
 
     def statistics(self) -> VectorIndexStatistics:
         return self.vector_store.statistics()
+
+    def indexed_document_ids(self, document_ids: Sequence[str]) -> set[str]:
+        expected = set(document_ids)
+        metadata_by_chunk_id = self.vector_store.statistics().metadata_by_chunk_id
+        return {
+            str(metadata["document_id"])
+            for metadata in metadata_by_chunk_id.values()
+            if metadata.get("document_id") in expected
+        }
 
     def legacy_status(self) -> LegacyCollectionStatus:
         legacy_name = self.config.base_collection_name
@@ -202,8 +215,8 @@ class IndexService:
                 continue
 
         deleted_orphans = 0
-        if delete_orphans:
-            deleted_orphans = self.delete_removed_vectors()
+        if delete_orphans and failed == 0:
+            deleted_orphans = self._delete_removed_vectors_for_records(records)
 
         return VectorIndexBuildSummary(
             collection_name=self.vector_store.statistics().collection_name,
@@ -215,12 +228,30 @@ class IndexService:
             failed=failed,
         )
 
-    def _embedding_rows(self, document_id: str | None = None) -> list[sqlite3.Row]:
+    def _delete_removed_vectors_for_records(self, records: list[VectorRecord]) -> int:
+        embeddings = {record.chunk_id for record in records}
+        indexed_ids = set(self.vector_store.statistics().metadata_by_chunk_id)
+        return self.vector_store.delete_embeddings(sorted(indexed_ids - embeddings))
+
+    def _embedding_rows(
+        self,
+        document_id: str | None = None,
+        document_ids: Sequence[str] | None = None,
+    ) -> list[sqlite3.Row]:
+        if document_id is not None and document_ids is not None:
+            raise ValueError("Use either document_id or document_ids, not both.")
         clauses = []
         parameters: list[object] = []
         if document_id:
             clauses.append("k.document_id = ?")
             parameters.append(document_id)
+        if document_ids is not None:
+            if not document_ids:
+                return []
+            placeholders = ", ".join("?" for _ in document_ids)
+            clauses.append(f"k.document_id IN ({placeholders})")
+            parameters.extend(document_ids)
+        clauses.append("d.is_enabled = 1")
         clauses.extend(["e.provider = ?", "e.model_name = ?", "e.embedding_dimension = ?"])
         parameters.extend([self.profile.provider, self.profile.model, self.profile.dimension])
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""

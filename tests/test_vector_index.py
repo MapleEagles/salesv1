@@ -149,6 +149,7 @@ def insert_embedding(
     provider: str = "mock",
     model: str = "mock-model",
     document_id: str = "doc",
+    enabled: bool = True,
 ) -> None:
     now = "2026-01-01T00:00:00+00:00"
     numeric_suffix = "".join(character for character in chunk_id if character.isdigit())
@@ -162,7 +163,7 @@ def insert_embedding(
                 created_at, updated_at
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            (document_id, f"{document_id}.pdf", f"{document_id}.pdf", "technical", 1, now, "filehash", "SUCCESS", now, now, 1, now, now),
+            (document_id, f"{document_id}.pdf", f"{document_id}.pdf", "technical", 1, now, "filehash", "SUCCESS", now, now, 1 if enabled else 0, now, now),
         )
         connection.execute(
             """
@@ -643,3 +644,29 @@ def test_build_after_missing_state_creates_active_collection_and_repeated_build_
     assert second.indexed == 0
     assert second.skipped_valid == 1
     assert service.count() == 1
+
+
+def test_index_all_documents_excludes_disabled_documents_from_vector_writes(tmp_path: Path) -> None:
+    service = make_service(tmp_path)
+    insert_embedding(service.database_path, "enabled_chunk", (0.0, 0.0, 1.0), "hash0", document_id="enabled_doc", enabled=True)
+    insert_embedding(service.database_path, "disabled_chunk", (1.0, 0.0, 0.0), "hash1", document_id="disabled_doc", enabled=False)
+
+    summary = service.index_all_documents()
+
+    assert summary.total_embeddings == 1
+    assert summary.indexed == 1
+    assert set(service.vector_store.records) == {"enabled_chunk"}
+    assert service.indexed_document_ids(["enabled_doc", "disabled_doc"]) == {"enabled_doc"}
+
+
+def test_index_documents_uses_prepared_enabled_document_ids_as_authoritative_set(tmp_path: Path) -> None:
+    service = make_service(tmp_path)
+    insert_embedding(service.database_path, "enabled_chunk", (0.0, 0.0, 1.0), "hash0", document_id="enabled_doc", enabled=True)
+    insert_embedding(service.database_path, "other_enabled_chunk", (0.0, 1.0, 0.0), "hash1", document_id="other_enabled_doc", enabled=True)
+    insert_embedding(service.database_path, "disabled_chunk", (1.0, 0.0, 0.0), "hash2", document_id="disabled_doc", enabled=False)
+
+    summary = service.index_documents(["enabled_doc"])
+
+    assert summary.total_embeddings == 1
+    assert service.vector_store.records.keys() == {"enabled_chunk"}
+    assert service.indexed_document_ids(["enabled_doc", "other_enabled_doc", "disabled_doc"]) == {"enabled_doc"}

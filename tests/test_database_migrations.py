@@ -3,7 +3,7 @@ from __future__ import annotations
 import sqlite3
 from pathlib import Path
 
-from src.database import connect_database, initialize_database
+from src.database import MIGRATIONS, connect_database, initialize_database
 
 
 def list_tables(database_path: Path) -> set[str]:
@@ -99,9 +99,14 @@ def test_initialize_database_records_migrations_and_is_idempotent(tmp_path: Path
             "SELECT name FROM schema_migrations WHERE name = ?",
             ("0004_create_chunk_embeddings",),
         ).fetchone()
+        index_state_migration = connection.execute(
+            "SELECT name FROM schema_migrations WHERE name = ?",
+            ("0005_create_index_state",),
+        ).fetchone()
 
-    assert migration_count == 4
+    assert migration_count == len(MIGRATIONS)
     assert chunk_embedding_migration["name"] == "0004_create_chunk_embeddings"
+    assert index_state_migration["name"] == "0005_create_index_state"
 
 
 def test_initialize_database_repairs_missing_chunk_embeddings_table(tmp_path: Path) -> None:

@@ -569,5 +569,55 @@ def test_vector_index_successful_build_marks_fresh() -> None:
     vector_source = ast.get_source_segment(source, vector_index)
 
     assert vector_source is not None
-    assert "if summary.failed == 0:" in vector_source
-    assert "index_state_service.mark_index_fresh()" in vector_source
+    assert "run_index_rebuild_with_session_guard(rebuild_service)" in vector_source
+    assert "index_service.index_all_documents()" not in vector_source
+    assert "index_state_service.mark_index_fresh()" not in vector_source
+
+
+def test_document_library_contains_explicit_rebuild_control() -> None:
+    source = APP_PATH.read_text(encoding="utf-8")
+    module = ast.parse(source)
+    document_library = function_node(module, "render_document_library")
+    library_source = ast.get_source_segment(source, document_library)
+
+    assert library_source is not None
+    assert "render_index_rebuild_shortcut(rebuild_service, index_status, \"document_library\")" in library_source
+
+
+def test_rebuild_action_has_stable_key_and_in_progress_guard() -> None:
+    source = APP_PATH.read_text(encoding="utf-8")
+    module = ast.parse(source)
+    action = function_node(module, "render_index_rebuild_action")
+    action_source = ast.get_source_segment(source, action)
+
+    assert action_source is not None
+    assert 'key=f"{key_prefix}_index_rebuild_button"' in action_source
+    assert "index_rebuild_in_progress" in action_source
+    assert "disabled=in_progress" in action_source
+
+
+def test_rebuild_session_guard_clears_flag_in_finally_and_stores_result() -> None:
+    source = APP_PATH.read_text(encoding="utf-8")
+    module = ast.parse(source)
+    guard = function_node(module, "run_index_rebuild_with_session_guard")
+    guard_source = ast.get_source_segment(source, guard)
+
+    assert guard_source is not None
+    assert 'st.session_state["index_rebuild_in_progress"] = True' in guard_source
+    assert 'st.session_state["index_rebuild_last_result"] = result' in guard_source
+    assert "finally:" in guard_source
+    assert 'st.session_state["index_rebuild_in_progress"] = False' in guard_source
+
+
+def test_rebuild_is_not_automatic_after_upload_or_lifecycle_actions() -> None:
+    source = APP_PATH.read_text(encoding="utf-8")
+    module = ast.parse(source)
+    upload = ast.get_source_segment(source, function_node(module, "render_document_import"))
+    lifecycle = ast.get_source_segment(source, function_node(module, "render_document_lifecycle_controls"))
+
+    assert upload is not None
+    assert lifecycle is not None
+    assert "rebuild(" not in upload
+    assert "run_index_rebuild" not in upload
+    assert "rebuild(" not in lifecycle
+    assert "run_index_rebuild" not in lifecycle

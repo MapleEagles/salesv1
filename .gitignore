@@ -1,9 +1,14 @@
 .venv/
+.venv-broken*/
+.venv_broken*/
 .env
 __pycache__/
 *.pyc
 .pytest_cache/
 .streamlit/
+build/
+dist/
+*.egg-info/
 data/documents/*
 data/chroma/*
 data/database/*

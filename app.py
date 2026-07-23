@@ -13,6 +13,7 @@ from src.documents.lifecycle_service import DocumentLifecycleResult, DocumentLif
 from src.documents.upload_service import DocumentUploadService, UploadBatchResult, UploadCandidate
 from src.embedding.embedding_service import EmbeddingService
 from src.indexing.index_state import IndexStateService, IndexStalenessStatus
+from src.indexing.rebuild_service import IndexRebuildProgress, IndexRebuildRequest, IndexRebuildResult, IndexRebuildService
 from src.ingestion.pdf_parser import ParsedPDFDocument
 from src.services.document_service import (
     DocumentCategory,
@@ -65,9 +66,12 @@ def render_document_library(
     upload_service: DocumentUploadService,
     lifecycle_service: DocumentLifecycleService,
     index_state_service: IndexStateService,
+    rebuild_service: IndexRebuildService,
 ) -> None:
     st.header("Document Library")
-    render_index_status_indicator(index_state_service.get_index_status())
+    index_status = index_state_service.get_index_status()
+    render_index_status_indicator(index_status)
+    render_index_rebuild_shortcut(rebuild_service, index_status, "document_library")
     render_document_import(document_service, upload_service, index_state_service)
 
     if st.button("Synchronize Document Library", key="document_library_sync_button"):
@@ -167,6 +171,9 @@ def render_upload_batch_result(batch_result: UploadBatchResult) -> None:
 
 
 def render_index_status_indicator(status: IndexStalenessStatus) -> None:
+    if st.session_state.get("index_rebuild_in_progress"):
+        st.info("Vector index rebuild is in progress.")
+        return
     if status.stale:
         details = f" Reason: {status.reason or 'document_library_changed'}."
         if status.changed_at:
@@ -177,6 +184,123 @@ def render_index_status_indicator(status: IndexStalenessStatus) -> None:
         if status.last_indexed_at:
             message += f" Last indexed at: {status.last_indexed_at}."
         st.success(message)
+
+
+def render_index_rebuild_shortcut(
+    rebuild_service: IndexRebuildService,
+    index_status: IndexStalenessStatus,
+    key_prefix: str,
+) -> None:
+    if index_status.stale:
+        st.subheader("Vector Index Rebuild")
+        st.caption("The document library changed. Rebuild explicitly when you are ready; this will not run automatically.")
+        render_index_rebuild_action(rebuild_service, "Rebuild Vector Index", key_prefix)
+    else:
+        with st.expander("Vector Index Rebuild", expanded=False):
+            st.caption("The vector index is currently marked fresh. You can rebuild manually if needed.")
+            render_index_rebuild_action(rebuild_service, "Rebuild Anyway", key_prefix)
+    render_index_rebuild_last_result()
+
+
+def render_index_rebuild_action(
+    rebuild_service: IndexRebuildService,
+    label: str,
+    key_prefix: str,
+) -> None:
+    in_progress = bool(st.session_state.get("index_rebuild_in_progress", False))
+    clicked = st.button(
+        label,
+        type="primary" if label == "Rebuild Vector Index" else "secondary",
+        disabled=in_progress,
+        key=f"{key_prefix}_index_rebuild_button",
+    )
+    if not clicked:
+        return
+    run_index_rebuild_with_session_guard(rebuild_service)
+
+
+def run_index_rebuild_with_session_guard(rebuild_service: IndexRebuildService) -> IndexRebuildResult | None:
+    if st.session_state.get("index_rebuild_in_progress"):
+        st.info("Vector index rebuild is already in progress.")
+        return None
+    st.session_state["index_rebuild_in_progress"] = True
+    st.session_state["index_rebuild_last_error"] = None
+    try:
+        result = execute_index_rebuild(rebuild_service)
+        st.session_state["index_rebuild_last_result"] = result
+        if result.success:
+            st.success("Vector index rebuild completed. Index status is fresh.")
+        else:
+            st.error("Last rebuild failed. The previous stale state has been preserved.")
+        return result
+    finally:
+        st.session_state["index_rebuild_in_progress"] = False
+
+
+def execute_index_rebuild(rebuild_service: IndexRebuildService) -> IndexRebuildResult:
+    progress = st.progress(0, text="Preparing vector index rebuild...")
+    status_box = st.empty()
+
+    def progress_callback(event: IndexRebuildProgress) -> None:
+        status_box.caption(event.message)
+        if event.percent is not None:
+            progress.progress(min(100, max(0, int(event.percent * 100))), text=event.message)
+
+    result = rebuild_service.rebuild(IndexRebuildRequest(force=True), progress_callback=progress_callback)
+    progress.progress(100, text="Vector index rebuild finished." if result.success else "Vector index rebuild stopped.")
+    return result
+
+
+def render_index_rebuild_last_result() -> None:
+    result = st.session_state.get("index_rebuild_last_result")
+    if not result:
+        return
+    render_index_rebuild_result(result)
+
+
+def render_index_rebuild_result(result: IndexRebuildResult) -> None:
+    st.subheader("Last Rebuild Result")
+    if result.success:
+        st.success("Vector index is up to date.")
+    else:
+        st.error("Last rebuild failed. The previous stale state has been preserved.")
+    col1, col2, col3, col4 = st.columns(4)
+    col1.metric("Documents discovered", result.total_documents_discovered)
+    col2.metric("Documents indexed", result.successfully_indexed_documents)
+    col3.metric("Documents skipped", result.skipped_documents)
+    col4.metric("Documents failed", result.failed_documents)
+    col5, col6, col7 = st.columns(3)
+    col5.metric("Chunks built", result.total_chunks)
+    col6.metric("Duration", f"{result.elapsed_seconds:.1f}s")
+    col7.metric("Index status", "Fresh" if result.index_marked_fresh else "Stale")
+    st.write(
+        {
+            "embedding provider": result.embedding_provider,
+            "embedding model": result.embedding_model,
+            "collection": result.collection_name or "",
+            "started at": result.started_at,
+            "completed at": result.completed_at,
+        }
+    )
+    if result.index_summary:
+        with st.expander("Vector write summary", expanded=False):
+            st.write(
+                {
+                    "total embeddings": result.index_summary.total_embeddings,
+                    "indexed": result.index_summary.indexed,
+                    "skipped valid": result.index_summary.skipped_valid,
+                    "reindexed stale": result.index_summary.reindexed_stale,
+                    "deleted orphans": result.index_summary.deleted_orphans,
+                    "failed": result.index_summary.failed,
+                }
+            )
+    if result.warnings:
+        for warning in result.warnings:
+            st.warning(warning)
+    if result.errors:
+        with st.expander("Rebuild errors", expanded=True):
+            for error in result.errors:
+                st.error(f"{error.stage}: {error.message}")
 
 
 def render_filters() -> tuple[DocumentCategory | None, str | None, bool | None, str | None]:
@@ -843,6 +967,7 @@ def render_vector_index(
     index_service: IndexService,
     embedding_service: EmbeddingService,
     index_state_service: IndexStateService,
+    rebuild_service: IndexRebuildService,
 ) -> None:
     st.header("Vector Index")
     render_index_status_indicator(index_state_service.get_index_status())
@@ -884,26 +1009,15 @@ def render_vector_index(
     )
 
     action1, action2, action3, action4, action5 = st.columns(5)
-    if action1.button("Build Index", key="vector_index_build_button"):
-        try:
-            summary = index_service.index_all_documents()
-        except RuntimeError as exc:
-            st.error(str(exc))
-        else:
-            st.session_state["vector_index_summary"] = summary
-            if summary.failed == 0:
-                index_state_service.mark_index_fresh()
-            st.success(f"Indexed {summary.indexed} vectors.")
-    if action2.button("Rebuild Stale", key="vector_index_rebuild_stale_button"):
-        try:
-            summary = index_service.rebuild_stale()
-        except RuntimeError as exc:
-            st.error(str(exc))
-        else:
-            st.session_state["vector_index_summary"] = summary
-            if summary.failed == 0:
-                index_state_service.mark_index_fresh()
-            st.success(f"Rebuilt {summary.reindexed_stale} stale vectors.")
+    rebuild_in_progress = bool(st.session_state.get("index_rebuild_in_progress", False))
+    if action1.button("Build Index", disabled=rebuild_in_progress, key="vector_index_build_button"):
+        result = run_index_rebuild_with_session_guard(rebuild_service)
+        if result and result.index_summary:
+            st.session_state["vector_index_summary"] = result.index_summary
+    if action2.button("Rebuild Stale", disabled=rebuild_in_progress, key="vector_index_rebuild_stale_button"):
+        result = run_index_rebuild_with_session_guard(rebuild_service)
+        if result and result.index_summary:
+            st.session_state["vector_index_summary"] = result.index_summary
     if action3.button("Refresh Status", key="vector_index_refresh_status_button"):
         st.session_state.pop("vector_index_summary", None)
     if action4.button(
@@ -942,6 +1056,7 @@ def render_vector_index(
                 "failed": summary.failed,
             }
         )
+    render_index_rebuild_last_result()
 
     st.write(
         {
@@ -1654,6 +1769,14 @@ def main() -> None:
         profile=embedding_profile,
         config=vector_index_config,
     )
+    rebuild_service = IndexRebuildService(
+        document_service=document_service,
+        structure_service=structure_service,
+        chunk_service=chunk_service,
+        embedding_service=embedding_service,
+        index_service=index_service,
+        index_state_service=index_state_service,
+    )
     retriever = Retriever(
         database_path=database_path,
         embedding_provider=embedding_service.provider,
@@ -1711,9 +1834,10 @@ def main() -> None:
             upload_service,
             lifecycle_service,
             index_state_service,
+            rebuild_service,
         )
     elif page == "Vector Index":
-        render_vector_index(index_service, embedding_service, index_state_service)
+        render_vector_index(index_service, embedding_service, index_state_service, rebuild_service)
     elif page == "Retrieval Debug":
         render_retrieval_engine(retriever, document_service, structure_service)
     elif page == "Retrieval Evaluation":
