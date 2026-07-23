@@ -409,6 +409,74 @@ def test_product_comparison_navigation_option_exists() -> None:
     assert any(isinstance(child, ast.Constant) and child.value == "Product Comparison" for child in ast.walk(main_node))
 
 
+def test_customer_projects_navigation_option_exists() -> None:
+    module = ast.parse(APP_PATH.read_text(encoding="utf-8"))
+    main_node = function_node(module, "main")
+
+    assert any(isinstance(child, ast.Constant) and child.value == "Customer Projects" for child in ast.walk(main_node))
+
+
+def test_customer_projects_widgets_have_explicit_keys() -> None:
+    module = ast.parse(APP_PATH.read_text(encoding="utf-8"))
+    functions = [
+        function_node(module, "render_customer_projects_workspace"),
+        function_node(module, "render_customer_create_form"),
+        function_node(module, "render_customer_edit_delete_controls"),
+        function_node(module, "render_project_create_form"),
+        function_node(module, "render_project_overview_controls"),
+        function_node(module, "render_project_profile_controls"),
+        function_node(module, "render_project_link_controls"),
+        function_node(module, "render_project_notes_controls"),
+        function_node(module, "render_project_action_controls"),
+    ]
+    keys: list[str] = []
+    missing_lines: list[int] = []
+    for function in functions:
+        for call in widget_calls(function):
+            key = key_value(call)
+            if key is None:
+                missing_lines.append(call.lineno)
+            elif key != "dynamic":
+                keys.append(key)
+
+    assert missing_lines == []
+    assert len(keys) == len(set(keys))
+    assert all(key.startswith("customer_projects_") for key in keys)
+
+
+def test_customer_projects_destructive_actions_require_confirmation() -> None:
+    source = APP_PATH.read_text(encoding="utf-8")
+    module = ast.parse(source)
+    customer_delete = ast.get_source_segment(source, function_node(module, "render_customer_edit_delete_controls"))
+    project_delete = ast.get_source_segment(source, function_node(module, "render_project_overview_controls"))
+
+    assert customer_delete is not None
+    assert project_delete is not None
+    assert "I understand this deletes only this customer record" in customer_delete
+    assert "disabled=not confirm" in customer_delete
+    assert "I understand this will not delete linked conversations" in project_delete
+    assert "disabled=not confirm" in project_delete
+
+
+def test_customer_projects_ui_does_not_directly_call_sql_openai_rag_or_comparison_run() -> None:
+    source = APP_PATH.read_text(encoding="utf-8")
+    module = ast.parse(source)
+    page_source = ast.get_source_segment(source, function_node(module, "render_customer_projects_workspace"))
+    link_source = ast.get_source_segment(source, function_node(module, "render_project_link_controls"))
+
+    assert page_source is not None
+    assert link_source is not None
+    combined = page_source + link_source
+    assert "SELECT " not in combined
+    assert "INSERT " not in combined
+    assert "UPDATE " not in combined
+    assert "DELETE " not in combined
+    assert "OpenAI(" not in combined
+    assert "rag_service.run(" not in combined
+    assert "comparison_service.run(" not in combined
+    assert "Compare Products" not in combined
+
+
 def test_product_comparison_widgets_and_session_keys_exist() -> None:
     source = APP_PATH.read_text(encoding="utf-8")
     module = ast.parse(source)
@@ -661,7 +729,7 @@ def test_streamlit_source_contains_no_deprecated_use_container_width() -> None:
 
 def test_streamlit_source_contains_no_common_chinese_mojibake() -> None:
     source = APP_PATH.read_text(encoding="utf-8")
-    mojibake_markers = ("Ã¨", "Ã¥", "Ã¦", "Ã§", "èƒ", "å‰", "æ–", "ç›")
+    mojibake_markers = ("Ã¨", "Ã¥", "Ã¦", "Ã§", "èƒ", "å‰", "æ–", "ç›", "èƒ¶ç²˜", "æ–‡æ¡£", "å‘é‡")
 
     assert not any(marker in source for marker in mojibake_markers)
 

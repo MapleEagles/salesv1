@@ -31,6 +31,34 @@ from src.comparison.export import ComparisonExportService, ExportFormat, ExportV
 from src.comparison.models import ComparisonContext, ComparisonRequest, ComparisonResult
 from src.comparison.presentation import STATUS_LABELS, comparison_table_rows, truncate_excerpt
 from src.comparison.service import ComparisonService, ComparisonValidationError
+from src.customers.models import (
+    ACTION_STATUS_LABELS,
+    NOTE_TYPE_LABELS,
+    PROJECT_STATUS_LABELS,
+    ProjectActionItem,
+    ProjectApplicationProfile,
+    ProjectNote,
+)
+from src.customers.presentation import (
+    action_item_rows,
+    comparison_link_rows,
+    conversation_link_rows,
+    customer_rows,
+    deterministic_summary_markdown,
+    note_rows,
+    project_rows,
+)
+from src.customers.repository import CustomerRepository
+from src.customers.service import (
+    CustomerProjectService,
+    CustomerProjectServiceError,
+    CustomerProjectValidationError,
+    action_status_labels,
+    comparison_metadata_from_message,
+    comparison_title_from_metadata,
+    note_type_labels,
+    project_status_labels,
+)
 from src.documents.lifecycle_service import DocumentLifecycleResult, DocumentLifecycleService
 from src.documents.upload_service import DocumentUploadService, UploadBatchResult, UploadCandidate
 from src.embedding.embedding_service import EmbeddingService
@@ -1395,6 +1423,417 @@ def clean_ui_error(exc: BaseException) -> str:
     return message
 
 
+def render_customer_projects_workspace(
+    project_service: CustomerProjectService,
+    chat_service: ChatService,
+) -> None:
+    st.header("Customer Projects")
+    st.caption("Local customer application workspace. This page stores project context and links to existing conversations or comparisons without running RAG automatically.")
+    st.session_state.setdefault("customer_projects_last_error", None)
+    st.session_state.setdefault("customer_projects_last_notice", None)
+    try:
+        customers = project_service.list_customers()
+    except RuntimeError as exc:
+        st.error(clean_ui_error(exc))
+        return
+
+    notice = st.session_state.get("customer_projects_last_notice")
+    error = st.session_state.get("customer_projects_last_error")
+    if notice:
+        st.success(str(notice))
+        st.session_state["customer_projects_last_notice"] = None
+    if error:
+        st.error(str(error))
+        st.session_state["customer_projects_last_error"] = None
+
+    render_customer_create_form(project_service)
+    if customers:
+        st.dataframe(customer_rows(customers), width="stretch", hide_index=True)
+    else:
+        st.info("Create a customer before adding projects.")
+        return
+
+    customer_options = {
+        f"{customer.name} ({customer.project_count} project(s), {customer.id[-6:]})": customer
+        for customer in customers
+    }
+    selected_customer_label = st.selectbox(
+        "Select customer",
+        list(customer_options),
+        key="customer_projects_customer_selector",
+    )
+    selected_customer = customer_options[selected_customer_label]
+    render_customer_edit_delete_controls(project_service, selected_customer.id, selected_customer.name)
+    render_project_create_form(project_service, selected_customer.id)
+
+    projects = project_service.list_projects(selected_customer.id)
+    if projects:
+        st.dataframe(project_rows(projects), width="stretch", hide_index=True)
+    else:
+        st.info("No projects for this customer yet.")
+        return
+
+    project_options = {f"{project.title} ({PROJECT_STATUS_LABELS[project.status]}, {project.id[-6:]})": project for project in projects}
+    selected_project_label = st.selectbox(
+        "Select project",
+        list(project_options),
+        key="customer_projects_project_selector",
+    )
+    selected_project = project_options[selected_project_label]
+    try:
+        summary = project_service.assemble_summary(selected_project.id)
+    except RuntimeError as exc:
+        st.error(clean_ui_error(exc))
+        return
+
+    overview_tab, profile_tab, links_tab, notes_tab, actions_tab, summary_tab = st.tabs(
+        ["Overview", "Application Profile", "Links", "Notes", "Action Items", "Summary"]
+    )
+    with overview_tab:
+        render_project_overview_controls(project_service, selected_project)
+    with profile_tab:
+        render_project_profile_controls(project_service, selected_project.id, summary.profile)
+    with links_tab:
+        render_project_link_controls(project_service, chat_service, selected_project.id, summary)
+    with notes_tab:
+        render_project_notes_controls(project_service, selected_project.id, summary.notes)
+    with actions_tab:
+        render_project_action_controls(project_service, selected_project.id, summary.action_items)
+    with summary_tab:
+        st.markdown(deterministic_summary_markdown(summary))
+
+
+def render_customer_create_form(project_service: CustomerProjectService) -> None:
+    with st.expander("Create customer", expanded=False):
+        with st.form("customer_projects_create_customer_form", clear_on_submit=True):
+            name = st.text_input("Customer or company name", key="customer_projects_create_customer_name")
+            company_name = st.text_input("Company name", key="customer_projects_create_company_name")
+            contact_name = st.text_input("Contact name", key="customer_projects_create_contact_name")
+            email = st.text_input("Email", key="customer_projects_create_email")
+            phone = st.text_input("Phone", key="customer_projects_create_phone")
+            notes = st.text_area("Notes", height=90, key="customer_projects_create_notes")
+            submitted = st.form_submit_button("Create Customer", type="primary", width="stretch", key="customer_projects_create_customer_button")
+        if submitted:
+            try:
+                project_service.create_customer(name, company_name, contact_name, email, phone, notes)
+                st.session_state["customer_projects_last_notice"] = "Customer created."
+                st.rerun()
+            except (CustomerProjectValidationError, RuntimeError) as exc:
+                st.warning(clean_ui_error(exc))
+
+
+def render_customer_edit_delete_controls(project_service: CustomerProjectService, customer_id: str, customer_name: str) -> None:
+    with st.expander("Edit or delete selected customer", expanded=False):
+        customer = next((item for item in project_service.list_customers() if item.id == customer_id), None)
+        if customer is None:
+            st.warning("Selected customer was not found.")
+            return
+        with st.form(f"customer_projects_edit_customer_form_{customer_id}", clear_on_submit=False):
+            name = st.text_input("Customer name", value=customer.name, key=f"customer_projects_edit_customer_name_{customer_id}")
+            company_name = st.text_input("Edit company name", value=customer.company_name, key=f"customer_projects_edit_company_name_{customer_id}")
+            contact_name = st.text_input("Edit contact name", value=customer.contact_name, key=f"customer_projects_edit_contact_name_{customer_id}")
+            email = st.text_input("Edit email", value=customer.email, key=f"customer_projects_edit_email_{customer_id}")
+            phone = st.text_input("Edit phone", value=customer.phone, key=f"customer_projects_edit_phone_{customer_id}")
+            notes = st.text_area("Edit customer notes", value=customer.notes, height=90, key=f"customer_projects_edit_notes_{customer_id}")
+            submitted = st.form_submit_button("Save Customer", width="stretch", key=f"customer_projects_save_customer_button_{customer_id}")
+        if submitted:
+            try:
+                project_service.update_customer(customer_id, name, company_name, contact_name, email, phone, notes)
+                st.session_state["customer_projects_last_notice"] = "Customer saved."
+                st.rerun()
+            except (CustomerProjectValidationError, RuntimeError) as exc:
+                st.warning(clean_ui_error(exc))
+
+        st.warning(f"Delete customer: {customer_name}. Customers with projects are blocked from deletion.")
+        confirm = st.checkbox(
+            "I understand this deletes only this customer record and never deletes chats, comparisons, documents, or vector data.",
+            key=f"customer_projects_delete_customer_confirm_{customer_id}",
+        )
+        if st.button(
+            "Delete Customer",
+            key=f"customer_projects_delete_customer_button_{customer_id}",
+            disabled=not confirm,
+        ):
+            try:
+                project_service.delete_customer(customer_id)
+                st.session_state["customer_projects_last_notice"] = "Customer deleted."
+                st.rerun()
+            except RuntimeError as exc:
+                st.warning(clean_ui_error(exc))
+
+
+def render_project_create_form(project_service: CustomerProjectService, customer_id: str) -> None:
+    with st.expander("Create project", expanded=False):
+        status_options = project_status_labels()
+        with st.form(f"customer_projects_create_project_form_{customer_id}", clear_on_submit=True):
+            title = st.text_input("Project title", key=f"customer_projects_create_project_title_{customer_id}")
+            status_label = st.selectbox("Project status", list(status_options), key=f"customer_projects_create_project_status_{customer_id}")
+            application = st.text_area("Application summary", height=80, key=f"customer_projects_create_project_application_{customer_id}")
+            description = st.text_area("Project description", height=80, key=f"customer_projects_create_project_description_{customer_id}")
+            submitted = st.form_submit_button("Create Project", type="primary", width="stretch", key=f"customer_projects_create_project_button_{customer_id}")
+        if submitted:
+            try:
+                project_service.create_project(customer_id, title, status_options[status_label], description, application)
+                st.session_state["customer_projects_last_notice"] = "Project created."
+                st.rerun()
+            except (CustomerProjectValidationError, RuntimeError) as exc:
+                st.warning(clean_ui_error(exc))
+
+
+def render_project_overview_controls(project_service: CustomerProjectService, project) -> None:
+    status_options = project_status_labels()
+    current_label = PROJECT_STATUS_LABELS[project.status]
+    with st.form(f"customer_projects_edit_project_form_{project.id}", clear_on_submit=False):
+        title = st.text_input("Edit project title", value=project.title, key=f"customer_projects_edit_project_title_{project.id}")
+        status_label = st.selectbox(
+            "Edit project status",
+            list(status_options),
+            index=list(status_options).index(current_label),
+            key=f"customer_projects_edit_project_status_{project.id}",
+        )
+        application = st.text_area("Edit application summary", value=project.application, height=90, key=f"customer_projects_edit_project_application_{project.id}")
+        description = st.text_area("Edit project description", value=project.description, height=90, key=f"customer_projects_edit_project_description_{project.id}")
+        submitted = st.form_submit_button("Save Project", width="stretch", key=f"customer_projects_save_project_button_{project.id}")
+    if submitted:
+        try:
+            project_service.update_project(project.id, title, status_options[status_label], description, application)
+            st.session_state["customer_projects_last_notice"] = "Project saved."
+            st.rerun()
+        except (CustomerProjectValidationError, RuntimeError) as exc:
+            st.warning(clean_ui_error(exc))
+
+    with st.expander("Delete selected project", expanded=False):
+        st.warning("Project deletion removes only project-owned profiles, notes, actions, and links.")
+        confirm = st.checkbox(
+            "I understand this will not delete linked conversations, comparison messages, exports, documents, or vector data.",
+            key=f"customer_projects_delete_project_confirm_{project.id}",
+        )
+        if st.button("Delete Project", key=f"customer_projects_delete_project_button_{project.id}", disabled=not confirm):
+            try:
+                project_service.delete_project(project.id)
+                st.session_state["customer_projects_last_notice"] = "Project deleted."
+                st.rerun()
+            except RuntimeError as exc:
+                st.warning(clean_ui_error(exc))
+
+
+def render_project_profile_controls(
+    project_service: CustomerProjectService,
+    project_id: str,
+    profile: ProjectApplicationProfile | None,
+) -> None:
+    profile = profile or ProjectApplicationProfile(project_id=project_id)
+    with st.form(f"customer_projects_profile_form_{project_id}", clear_on_submit=False):
+        col1, col2 = st.columns(2)
+        substrate_a = col1.text_input("Substrate/material A", value=profile.substrate_a, key=f"customer_projects_profile_substrate_a_{project_id}")
+        substrate_b = col2.text_input("Substrate/material B", value=profile.substrate_b, key=f"customer_projects_profile_substrate_b_{project_id}")
+        surface_condition = st.text_input("Surface condition", value=profile.surface_condition, key=f"customer_projects_profile_surface_condition_{project_id}")
+        application_method = st.text_input("Application method", value=profile.application_method, key=f"customer_projects_profile_application_method_{project_id}")
+        bond_gap = st.text_input("Bond gap", value=profile.bond_gap, key=f"customer_projects_profile_bond_gap_{project_id}")
+        cure_constraints = st.text_area("Cure constraints", value=profile.cure_constraints, height=80, key=f"customer_projects_profile_cure_constraints_{project_id}")
+        fixture_time_requirement = st.text_input("Fixture-time requirement", value=profile.fixture_time_requirement, key=f"customer_projects_profile_fixture_time_{project_id}")
+        service_temperature = st.text_input("Service-temperature range", value=profile.service_temperature, key=f"customer_projects_profile_service_temperature_{project_id}")
+        environmental_exposure = st.text_area("Environmental exposure", value=profile.environmental_exposure, height=80, key=f"customer_projects_profile_environmental_exposure_{project_id}")
+        flexibility_requirement = st.text_input("Flexibility requirement", value=profile.flexibility_requirement, key=f"customer_projects_profile_flexibility_{project_id}")
+        production_speed = st.text_input("Production speed", value=profile.production_speed, key=f"customer_projects_profile_production_speed_{project_id}")
+        production_constraints = st.text_area("Production constraints", value=profile.production_constraints, height=80, key=f"customer_projects_profile_production_constraints_{project_id}")
+        regulatory_requirements = st.text_area("Safety/regulatory needs", value=profile.regulatory_requirements, height=80, key=f"customer_projects_profile_regulatory_{project_id}")
+        annual_volume = st.text_input("Annual volume", value=profile.annual_volume, key=f"customer_projects_profile_annual_volume_{project_id}")
+        additional_context = st.text_area("Additional notes", value=profile.additional_context, height=90, key=f"customer_projects_profile_additional_context_{project_id}")
+        submitted = st.form_submit_button("Save Application Profile", type="primary", width="stretch", key=f"customer_projects_profile_save_button_{project_id}")
+    if submitted:
+        try:
+            project_service.save_profile(
+                ProjectApplicationProfile(
+                    project_id=project_id,
+                    substrate_a=substrate_a,
+                    substrate_b=substrate_b,
+                    surface_condition=surface_condition,
+                    application_method=application_method,
+                    bond_gap=bond_gap,
+                    cure_constraints=cure_constraints,
+                    fixture_time_requirement=fixture_time_requirement,
+                    service_temperature=service_temperature,
+                    environmental_exposure=environmental_exposure,
+                    flexibility_requirement=flexibility_requirement,
+                    production_speed=production_speed,
+                    production_constraints=production_constraints,
+                    regulatory_requirements=regulatory_requirements,
+                    annual_volume=annual_volume,
+                    additional_context=additional_context,
+                )
+            )
+            st.session_state["customer_projects_last_notice"] = "Application profile saved."
+            st.rerun()
+        except (CustomerProjectValidationError, RuntimeError) as exc:
+            st.warning(clean_ui_error(exc))
+
+
+def render_project_link_controls(project_service: CustomerProjectService, chat_service: ChatService, project_id: str, summary) -> None:
+    st.subheader("Linked conversations")
+    conversations = chat_service.list_conversations()
+    linked_ids = {link.conversation_id for link in summary.conversations}
+    available = [conversation for conversation in conversations if conversation.id not in linked_ids]
+    conversation_options = {f"{conversation.title} ({conversation.updated_at[:19]}, {conversation.id[-6:]})": conversation.id for conversation in available}
+    selected_conversation_labels = st.multiselect(
+        "Select existing conversations to link",
+        list(conversation_options),
+        key=f"customer_projects_conversation_link_selector_{project_id}",
+    )
+    if st.button("Link Conversations", key=f"customer_projects_link_conversations_button_{project_id}"):
+        try:
+            for label in selected_conversation_labels:
+                project_service.link_conversation(project_id, conversation_options[label])
+            st.session_state["customer_projects_last_notice"] = "Conversation links saved."
+            st.rerun()
+        except RuntimeError as exc:
+            st.warning(clean_ui_error(exc))
+    if summary.conversations:
+        st.dataframe(conversation_link_rows(summary.conversations), width="stretch", hide_index=True)
+    for link in summary.conversations:
+        if st.button("Unlink Conversation", key=f"customer_projects_unlink_conversation_{project_id}_{link.conversation_id}"):
+            project_service.unlink_conversation(project_id, link.conversation_id)
+            st.session_state["customer_projects_last_notice"] = "Conversation unlinked."
+            st.rerun()
+
+    if st.button("Start Linked Chat", key=f"customer_projects_start_chat_button_{project_id}"):
+        try:
+            started = project_service.start_project_chat(project_id)
+            st.session_state["customer_projects_last_notice"] = f"Created and linked chat: {started.title}"
+            st.session_state["customer_projects_chat_prefill_context"] = started.visible_context
+            st.rerun()
+        except RuntimeError as exc:
+            st.warning(clean_ui_error(exc))
+    prefill_context = st.session_state.get("customer_projects_chat_prefill_context")
+    if prefill_context:
+        st.text_area(
+            "Visible project context for new chat",
+            value=str(prefill_context),
+            height=180,
+            disabled=True,
+            key=f"customer_projects_chat_prefill_preview_{project_id}",
+        )
+
+    st.subheader("Linked comparisons")
+    saved_comparisons = list_saved_comparison_messages(chat_service)
+    comparison_options: dict[str, tuple[ChatConversation, ChatWorkspaceMessage, dict[str, object]]] = {}
+    for conversation, message in saved_comparisons:
+        metadata = comparison_metadata_from_message(message)
+        if metadata is None:
+            continue
+        message_id = str(message.metadata.get("message_id") or "")
+        label = f"{conversation.title} - {message.timestamp[:19]} ({message_id[-6:]})"
+        comparison_options[label] = (conversation, message, metadata)
+    selected_comparison_label = st.selectbox(
+        "Saved comparison to link",
+        [""] + list(comparison_options),
+        key=f"customer_projects_comparison_link_selector_{project_id}",
+    )
+    if st.button("Link Saved Comparison", key=f"customer_projects_link_comparison_button_{project_id}") and selected_comparison_label:
+        conversation, message, metadata = comparison_options[selected_comparison_label]
+        try:
+            project_service.link_comparison(
+                project_id=project_id,
+                title=comparison_title_from_metadata(metadata, selected_comparison_label),
+                conversation_id=conversation.id,
+                message_id=str(message.metadata.get("message_id") or "") or None,
+                metadata=metadata,
+            )
+            st.session_state["customer_projects_last_notice"] = "Comparison linked."
+            st.rerun()
+        except RuntimeError as exc:
+            st.warning(clean_ui_error(exc))
+    if summary.comparisons:
+        st.dataframe(comparison_link_rows(summary.comparisons), width="stretch", hide_index=True)
+    for link in summary.comparisons:
+        if st.button("Unlink Comparison", key=f"customer_projects_unlink_comparison_{project_id}_{link.created_at}_{link.title}"):
+            project_service.unlink_comparison(project_id, link.title, link.created_at)
+            st.session_state["customer_projects_last_notice"] = "Comparison unlinked."
+            st.rerun()
+
+    if st.button("Prepare Product Comparison Prefill", key=f"customer_projects_prepare_comparison_prefill_button_{project_id}"):
+        prefill = project_service.comparison_prefill(project_id)
+        st.session_state["product_comparison_application_context"] = prefill.application_context
+        st.session_state["product_comparison_substrates_materials"] = prefill.substrates_materials
+        st.session_state["product_comparison_service_temperature"] = prefill.service_temperature
+        st.session_state["product_comparison_cure_constraints"] = prefill.cure_constraints
+        st.session_state["product_comparison_process_constraints"] = prefill.process_constraints
+        st.session_state["product_comparison_environmental_exposure"] = prefill.environmental_exposure
+        st.session_state["product_comparison_customer_priorities"] = prefill.customer_priorities
+        st.session_state["product_comparison_additional_notes"] = prefill.additional_notes
+        st.success("Product Comparison fields were prefilled. Open Product Comparison and click Compare only when ready.")
+
+
+def render_project_notes_controls(project_service: CustomerProjectService, project_id: str, notes: tuple[ProjectNote, ...]) -> None:
+    st.dataframe(note_rows(notes), width="stretch", hide_index=True) if notes else st.info("No project notes yet.")
+    type_options = note_type_labels()
+    with st.form(f"customer_projects_note_form_{project_id}", clear_on_submit=True):
+        note_type_label = st.selectbox("Note type", list(type_options), key=f"customer_projects_note_type_{project_id}")
+        content = st.text_area("Note content", height=100, key=f"customer_projects_note_content_{project_id}")
+        submitted = st.form_submit_button("Add Note", type="primary", width="stretch", key=f"customer_projects_add_note_button_{project_id}")
+    if submitted:
+        try:
+            project_service.create_note(project_id, type_options[note_type_label], content)
+            st.session_state["customer_projects_last_notice"] = "Note added."
+            st.rerun()
+        except (CustomerProjectValidationError, RuntimeError) as exc:
+            st.warning(clean_ui_error(exc))
+    for note in notes:
+        with st.expander(f"{NOTE_TYPE_LABELS[note.note_type]} - {note.created_at[:19]}", expanded=False):
+            edit_type_label = st.selectbox(
+                "Edit note type",
+                list(type_options),
+                index=list(type_options.values()).index(note.note_type),
+                key=f"customer_projects_edit_note_type_{note.id}",
+            )
+            edit_content = st.text_area("Edit note content", value=note.content, height=100, key=f"customer_projects_edit_note_content_{note.id}")
+            col1, col2 = st.columns(2)
+            if col1.button("Save Note", key=f"customer_projects_save_note_button_{note.id}"):
+                project_service.update_note(note.id, type_options[edit_type_label], edit_content)
+                st.session_state["customer_projects_last_notice"] = "Note saved."
+                st.rerun()
+            if col2.button("Delete Note", key=f"customer_projects_delete_note_button_{note.id}"):
+                project_service.delete_note(note.id)
+                st.session_state["customer_projects_last_notice"] = "Note deleted."
+                st.rerun()
+
+
+def render_project_action_controls(project_service: CustomerProjectService, project_id: str, action_items: tuple[ProjectActionItem, ...]) -> None:
+    st.dataframe(action_item_rows(action_items), width="stretch", hide_index=True) if action_items else st.info("No action items yet.")
+    status_options = action_status_labels()
+    with st.form(f"customer_projects_action_form_{project_id}", clear_on_submit=True):
+        description = st.text_area("Action description", height=80, key=f"customer_projects_action_description_{project_id}")
+        status_label = st.selectbox("Action status", list(status_options), key=f"customer_projects_action_status_{project_id}")
+        due_date = st.text_input("Due date (YYYY-MM-DD)", key=f"customer_projects_action_due_date_{project_id}")
+        submitted = st.form_submit_button("Add Action Item", type="primary", width="stretch", key=f"customer_projects_add_action_button_{project_id}")
+    if submitted:
+        try:
+            project_service.create_action_item(project_id, description, status_options[status_label], due_date)
+            st.session_state["customer_projects_last_notice"] = "Action item added."
+            st.rerun()
+        except (CustomerProjectValidationError, RuntimeError) as exc:
+            st.warning(clean_ui_error(exc))
+    for item in action_items:
+        with st.expander(f"{ACTION_STATUS_LABELS[item.status]} - {item.description[:80]}", expanded=False):
+            edit_description = st.text_area("Edit action description", value=item.description, height=80, key=f"customer_projects_edit_action_description_{item.id}")
+            edit_status_label = st.selectbox(
+                "Edit action status",
+                list(status_options),
+                index=list(status_options.values()).index(item.status),
+                key=f"customer_projects_edit_action_status_{item.id}",
+            )
+            edit_due_date = st.text_input("Edit due date (YYYY-MM-DD)", value=item.due_date, key=f"customer_projects_edit_action_due_date_{item.id}")
+            col1, col2 = st.columns(2)
+            if col1.button("Save Action Item", key=f"customer_projects_save_action_button_{item.id}"):
+                project_service.update_action_item(item.id, edit_description, status_options[edit_status_label], edit_due_date)
+                st.session_state["customer_projects_last_notice"] = "Action item saved."
+                st.rerun()
+            if col2.button("Delete Action Item", key=f"customer_projects_delete_action_button_{item.id}"):
+                project_service.delete_action_item(item.id)
+                st.session_state["customer_projects_last_notice"] = "Action item deleted."
+                st.rerun()
+
+
 def render_chat_workspace(
     rag_service: RAGService,
     chat_service: ChatService,
@@ -2428,6 +2867,7 @@ def main() -> None:
         active_collection_provider=active_collection_provider,
     )
     chat_service = ChatService(ChatRepository(database_path))
+    customer_project_service = CustomerProjectService(CustomerRepository(database_path), chat_service)
     retriever = Retriever(
         database_path=database_path,
         embedding_provider=embedding_service.provider,
@@ -2442,6 +2882,7 @@ def main() -> None:
     chunk_service.initialize()
     embedding_service.initialize()
     chat_service.initialize()
+    customer_project_service.initialize()
 
     st.title("胶粘剂工程师智能体")
     st.subheader("当前阶段：本地文档管理与 PDF 解析元数据")
@@ -2474,6 +2915,7 @@ def main() -> None:
             "Retrieval Evaluation",
             "Chat Workspace",
             "Product Comparison",
+            "Customer Projects",
             "RAG Debug",
         ],
         key="app_navigation",
@@ -2501,6 +2943,8 @@ def main() -> None:
         render_chat_workspace(rag_service, chat_service, index_service, index_state_service, settings, settings.openai_generation_model)
     elif page == "Product Comparison":
         render_product_comparison_workspace(comparison_service, chat_service, index_service, index_state_service, settings, settings.openai_generation_model)
+    elif page == "Customer Projects":
+        render_customer_projects_workspace(customer_project_service, chat_service)
     elif page == "RAG Debug":
         render_rag_debug(rag_service, settings.openai_generation_model)
 

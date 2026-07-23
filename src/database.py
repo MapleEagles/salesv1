@@ -134,6 +134,110 @@ CREATE INDEX IF NOT EXISTS idx_chat_messages_conversation_sequence
 ON chat_messages(conversation_id, sequence_number, id);
 """
 
+CUSTOMER_PROJECTS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS customers (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    company_name TEXT,
+    contact_name TEXT,
+    email TEXT,
+    phone TEXT,
+    notes TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS customer_projects (
+    id TEXT PRIMARY KEY,
+    customer_id TEXT NOT NULL,
+    title TEXT NOT NULL,
+    status TEXT NOT NULL,
+    description TEXT,
+    application TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY(customer_id) REFERENCES customers(id) ON DELETE RESTRICT
+);
+
+CREATE TABLE IF NOT EXISTS project_application_profiles (
+    project_id TEXT PRIMARY KEY,
+    substrate_a TEXT,
+    substrate_b TEXT,
+    surface_condition TEXT,
+    application_method TEXT,
+    bond_gap TEXT,
+    cure_constraints TEXT,
+    fixture_time_requirement TEXT,
+    service_temperature TEXT,
+    environmental_exposure TEXT,
+    flexibility_requirement TEXT,
+    production_speed TEXT,
+    production_constraints TEXT,
+    regulatory_requirements TEXT,
+    annual_volume TEXT,
+    additional_context TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY(project_id) REFERENCES customer_projects(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS project_conversations (
+    project_id TEXT NOT NULL,
+    conversation_id TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY(project_id, conversation_id),
+    FOREIGN KEY(project_id) REFERENCES customer_projects(id) ON DELETE CASCADE,
+    FOREIGN KEY(conversation_id) REFERENCES chat_conversations(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS project_comparisons (
+    project_id TEXT NOT NULL,
+    conversation_id TEXT,
+    message_id TEXT,
+    title TEXT NOT NULL,
+    metadata_json TEXT,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY(project_id, title, created_at),
+    FOREIGN KEY(project_id) REFERENCES customer_projects(id) ON DELETE CASCADE,
+    FOREIGN KEY(conversation_id) REFERENCES chat_conversations(id) ON DELETE SET NULL,
+    FOREIGN KEY(message_id) REFERENCES chat_messages(id) ON DELETE SET NULL
+);
+
+CREATE TABLE IF NOT EXISTS project_notes (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL,
+    note_type TEXT NOT NULL,
+    content TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY(project_id) REFERENCES customer_projects(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS project_action_items (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL,
+    description TEXT NOT NULL,
+    status TEXT NOT NULL,
+    due_date TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY(project_id) REFERENCES customer_projects(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_customer_projects_customer
+ON customer_projects(customer_id, updated_at DESC, id DESC);
+
+CREATE INDEX IF NOT EXISTS idx_project_notes_project
+ON project_notes(project_id, created_at ASC, id ASC);
+
+CREATE INDEX IF NOT EXISTS idx_project_action_items_project
+ON project_action_items(project_id, status ASC, due_date ASC, created_at ASC, id ASC);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_project_comparisons_project_message
+ON project_comparisons(project_id, message_id)
+WHERE message_id IS NOT NULL;
+"""
+
 
 MIGRATIONS: tuple[tuple[str, str], ...] = (
     ("0001_create_documents", DOCUMENTS_SCHEMA),
@@ -142,6 +246,7 @@ MIGRATIONS: tuple[tuple[str, str], ...] = (
     ("0004_create_chunk_embeddings", CHUNK_EMBEDDINGS_SCHEMA),
     ("0005_create_index_state", INDEX_STATE_SCHEMA),
     ("0006_create_chat_history", CHAT_HISTORY_SCHEMA),
+    ("0007_create_customer_projects", CUSTOMER_PROJECTS_SCHEMA),
 )
 
 
@@ -153,6 +258,7 @@ def connect_database(database_path: Path) -> sqlite3.Connection:
     database_path.parent.mkdir(parents=True, exist_ok=True)
     connection = sqlite3.connect(database_path)
     connection.row_factory = sqlite3.Row
+    connection.execute("PRAGMA foreign_keys = ON")
     return connection
 
 
