@@ -101,7 +101,12 @@ CREATE TABLE IF NOT EXISTS index_state (
     stale INTEGER NOT NULL,
     reason TEXT,
     changed_at TEXT,
-    last_indexed_at TEXT
+    last_indexed_at TEXT,
+    active_collection_name TEXT,
+    previous_collection_name TEXT,
+    active_generation INTEGER NOT NULL DEFAULT 0,
+    activated_at TEXT,
+    rebuild_status TEXT
 )
 """
 
@@ -163,4 +168,22 @@ def initialize_database(database_path: Path) -> None:
                 """,
                 (migration_name, datetime.now(UTC).isoformat()),
             )
+        _ensure_index_state_columns(connection)
         connection.commit()
+
+
+def _ensure_index_state_columns(connection: sqlite3.Connection) -> None:
+    existing_columns = {
+        row["name"]
+        for row in connection.execute("PRAGMA table_info(index_state)").fetchall()
+    }
+    required_columns = {
+        "active_collection_name": "TEXT",
+        "previous_collection_name": "TEXT",
+        "active_generation": "INTEGER NOT NULL DEFAULT 0",
+        "activated_at": "TEXT",
+        "rebuild_status": "TEXT",
+    }
+    for column_name, column_sql in required_columns.items():
+        if column_name not in existing_columns:
+            connection.execute(f"ALTER TABLE index_state ADD COLUMN {column_name} {column_sql}")

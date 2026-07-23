@@ -3,6 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+from src.vector_index.active_collection import ActiveCollectionProvider
 from src.vector_index.config import VectorIndexConfig, build_collection_name
 from src.vector_index.models import (
     EmbeddingProfile,
@@ -21,35 +22,55 @@ class ChromaVectorStore:
         persist_directory: Path,
         profile: EmbeddingProfile,
         config: VectorIndexConfig | None = None,
+        active_collection_provider: ActiveCollectionProvider | None = None,
     ) -> None:
         self.persist_directory = persist_directory
         self.profile = profile
         self.config = config or VectorIndexConfig()
-        self._collection_name = build_collection_name(
+        self._default_collection_name = build_collection_name(
             self.config.base_collection_name,
             profile.provider,
             profile.model,
             profile.dimension,
         )
+        self.active_collection_provider = active_collection_provider
 
     @property
     def collection_name(self) -> str:
-        return self._collection_name
+        if self.active_collection_provider:
+            active_name = self.active_collection_provider.get_active_collection_name()
+            if active_name:
+                return active_name
+        return self._default_collection_name
+
+    @property
+    def default_collection_name(self) -> str:
+        return self._default_collection_name
+
+    def initialize_active_collection_state(self) -> None:
+        if self.active_collection_provider:
+            self.active_collection_provider.initialize_legacy_active_collection(
+                self.default_collection_name,
+                self.collection_exists,
+            )
 
     def create_index(self) -> None:
+        self.create_collection(self.collection_name)
+
+    def create_collection(self, collection_name: str) -> None:
         self.persist_directory.mkdir(parents=True, exist_ok=True)
         self._client().get_or_create_collection(
-            name=self.collection_name,
+            name=collection_name,
             metadata={"hnsw:space": self.config.distance_metric},
         )
 
     def delete_index(self) -> None:
         self.delete_collection(self.collection_name)
 
-    def index_embeddings(self, records: list[VectorRecord]) -> int:
+    def index_embeddings(self, records: list[VectorRecord], collection_name: str | None = None) -> int:
         if not records:
             return 0
-        collection = self._collection()
+        collection = self._collection(collection_name)
         collection.add(
             ids=[record.chunk_id for record in records],
             embeddings=[list(record.embedding) for record in records],
@@ -57,29 +78,33 @@ class ChromaVectorStore:
         )
         return len(records)
 
-    def delete_embeddings(self, chunk_ids: list[str]) -> int:
+    def delete_embeddings(self, chunk_ids: list[str], collection_name: str | None = None) -> int:
         if not chunk_ids:
             return 0
-        collection = self._collection()
-        existing = set(self._metadata_by_chunk_id(self.collection_name).keys())
+        target = collection_name or self.collection_name
+        collection = self._collection(target)
+        existing = set(self._metadata_by_chunk_id(target).keys())
         targets = [chunk_id for chunk_id in chunk_ids if chunk_id in existing]
         if targets:
             collection.delete(ids=targets)
         return len(targets)
 
-    def update_embedding(self, record: VectorRecord) -> None:
-        self._collection().upsert(
+    def update_embedding(self, record: VectorRecord, collection_name: str | None = None) -> None:
+        self._collection(collection_name).upsert(
             ids=[record.chunk_id],
             embeddings=[list(record.embedding)],
             metadatas=[self._metadata_for_record(record)],
         )
 
     def search(self, embedding: tuple[float, ...], top_k: int) -> list[VectorSearchResult]:
+        return self.search_collection(self.collection_name, embedding, top_k)
+
+    def search_collection(self, collection_name: str, embedding: tuple[float, ...], top_k: int) -> list[VectorSearchResult]:
         if top_k < 1:
             raise ValueError("top_k must be at least 1.")
-        if not self.collection_exists():
+        if not self.collection_exists(collection_name):
             raise VectorIndexNotReadyError("Active vector collection has not been built yet. Build or migrate the index first.")
-        collection = self._client().get_collection(name=self.collection_name)
+        collection = self._client().get_collection(name=collection_name)
         result = collection.query(
             query_embeddings=[list(embedding)],
             n_results=top_k,
@@ -99,9 +124,12 @@ class ChromaVectorStore:
         ]
 
     def count(self) -> int:
-        if not self.collection_exists():
+        return self.count_collection(self.collection_name)
+
+    def count_collection(self, collection_name: str) -> int:
+        if not self.collection_exists(collection_name):
             return 0
-        return int(self._client().get_collection(name=self.collection_name).count())
+        return int(self._client().get_collection(name=collection_name).count())
 
     def statistics(self) -> VectorIndexStatistics:
         return self.statistics_for_collection(self.collection_name)
@@ -145,6 +173,19 @@ class ChromaVectorStore:
                 return
             raise
 
+    def list_collection_names(self) -> list[str]:
+        try:
+            collections = self._client().list_collections()
+        except AttributeError:
+            return []
+        names: list[str] = []
+        for collection in collections:
+            name = getattr(collection, "name", None)
+            if name is None:
+                name = str(collection)
+            names.append(str(name))
+        return sorted(names)
+
     def _client(self) -> Any:
         try:
             import chromadb
@@ -153,8 +194,11 @@ class ChromaVectorStore:
         self.persist_directory.mkdir(parents=True, exist_ok=True)
         return chromadb.PersistentClient(path=str(self.persist_directory))
 
-    def _collection(self) -> Any:
-        return self._client().get_or_create_collection(name=self.collection_name)
+    def _collection(self, collection_name: str | None = None) -> Any:
+        return self._client().get_or_create_collection(
+            name=collection_name or self.collection_name,
+            metadata={"hnsw:space": self.config.distance_metric},
+        )
 
     def _metadata_for_record(self, record: VectorRecord) -> VectorMetadata:
         metadata = dict(record.metadata)

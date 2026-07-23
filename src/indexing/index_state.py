@@ -17,6 +17,11 @@ class IndexStalenessStatus:
     reason: str | None = None
     changed_at: str | None = None
     last_indexed_at: str | None = None
+    active_collection_name: str | None = None
+    previous_collection_name: str | None = None
+    active_generation: int = 0
+    activated_at: str | None = None
+    rebuild_status: str | None = None
 
 
 class IndexStateService:
@@ -27,7 +32,14 @@ class IndexStateService:
         initialize_database(self.database_path)
         with connect_database(self.database_path) as connection:
             row = connection.execute(
-                "SELECT stale, reason, changed_at, last_indexed_at FROM index_state WHERE id = ?",
+                """
+                SELECT
+                    stale, reason, changed_at, last_indexed_at,
+                    active_collection_name, previous_collection_name,
+                    active_generation, activated_at, rebuild_status
+                FROM index_state
+                WHERE id = ?
+                """,
                 (INDEX_STATE_ID,),
             ).fetchone()
         if row is None:
@@ -37,6 +49,11 @@ class IndexStateService:
             reason=row["reason"],
             changed_at=row["changed_at"],
             last_indexed_at=row["last_indexed_at"],
+            active_collection_name=row["active_collection_name"],
+            previous_collection_name=row["previous_collection_name"],
+            active_generation=int(row["active_generation"] or 0),
+            activated_at=row["activated_at"],
+            rebuild_status=row["rebuild_status"],
         )
 
     def is_index_stale(self) -> bool:

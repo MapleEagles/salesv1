@@ -10,8 +10,9 @@ from src.indexing.index_state import IndexStateService
 from src.services.chunk_service import ChunkService
 from src.services.document_service import DocumentRecord, DocumentService
 from src.services.structure_service import StructureService
+from src.vector_index.active_collection import ActiveCollectionProvider, is_managed_collection_name
 from src.vector_index.index_service import IndexService
-from src.vector_index.models import VectorIndexBuildSummary
+from src.vector_index.models import VectorIndexBuildSummary, VectorValidationReport
 
 
 ProgressCallback = Callable[["IndexRebuildProgress"], None]
@@ -57,6 +58,17 @@ class IndexRebuildResult:
     errors: tuple[IndexRebuildError, ...]
     index_marked_fresh: bool
     index_summary: VectorIndexBuildSummary | None = None
+    previous_active_collection: str | None = None
+    staging_collection: str | None = None
+    activated_collection: str | None = None
+    active_generation: int = 0
+    expected_documents: int = 0
+    actual_indexed_documents: int = 0
+    expected_vector_records: int = 0
+    actual_vector_records: int = 0
+    activation_success: bool = False
+    cleanup_warnings: tuple[str, ...] = ()
+    abandoned_staging_cleaned: bool = False
 
 
 class IndexRebuildService:
@@ -68,6 +80,7 @@ class IndexRebuildService:
         embedding_service: EmbeddingService,
         index_service: IndexService,
         index_state_service: IndexStateService,
+        active_collection_provider: ActiveCollectionProvider | None = None,
     ) -> None:
         self.document_service = document_service
         self.structure_service = structure_service
@@ -75,6 +88,8 @@ class IndexRebuildService:
         self.embedding_service = embedding_service
         self.index_service = index_service
         self.index_state_service = index_state_service
+        self.active_collection_provider = active_collection_provider
+        self._rebuild_in_progress = False
 
     def rebuild(
         self,
@@ -84,13 +99,211 @@ class IndexRebuildService:
         _ = request or IndexRebuildRequest()
         started_at = utc_now_iso()
         start_time = datetime.now(UTC)
+        if self._rebuild_in_progress:
+            return self._result(
+                started_at,
+                start_time,
+                [],
+                [],
+                0,
+                0,
+                None,
+                [],
+                [IndexRebuildError("guard", "A vector index rebuild is already running in this process.")],
+                False,
+                None,
+            )
+        self._rebuild_in_progress = True
+        try:
+            if self.active_collection_provider is None:
+                return self._rebuild_in_place_legacy(started_at, start_time, progress_callback)
+            return self._rebuild_atomic(started_at, start_time, progress_callback)
+        finally:
+            self._rebuild_in_progress = False
+
+    def _rebuild_atomic(
+        self,
+        started_at: str,
+        start_time: datetime,
+        progress_callback: ProgressCallback | None,
+    ) -> IndexRebuildResult:
         warnings: list[str] = []
+        cleanup_warnings: list[str] = []
         errors: list[IndexRebuildError] = []
-        total_chunks = 0
-        collection_name: str | None = None
-        index_summary: VectorIndexBuildSummary | None = None
         documents: list[DocumentRecord] = []
         eligible_documents: list[DocumentRecord] = []
+        total_chunks = 0
+        index_summary: VectorIndexBuildSummary | None = None
+        previous_active_collection: str | None = None
+        staging_collection: str | None = None
+        actual_vector_records = 0
+        successfully_indexed_documents = 0
+        active_generation = 0
+        abandoned_staging_cleaned = False
+
+        self._emit(progress_callback, "inspect", "Inspecting document library.", percent=0.05)
+        try:
+            documents = self.document_service.list_documents()
+            eligible_documents = [document for document in documents if document.is_enabled]
+            previous_active_collection = self.active_collection_provider.get_active_collection_name()
+        except (RuntimeError, sqlite3.DatabaseError) as exc:
+            errors.append(IndexRebuildError("inspect", sanitize_rebuild_error(exc)))
+            return self._result(started_at, start_time, documents, eligible_documents, 0, 0, None, warnings, errors, False, None)
+
+        skipped_documents = len(documents) - len(eligible_documents)
+        if eligible_documents:
+            self._emit(progress_callback, "prepare", "Preparing eligible documents.", completed=0, total=len(eligible_documents), percent=0.12)
+            total_chunks = self._prepare_documents(eligible_documents, errors, progress_callback)
+        else:
+            warnings.append("No eligible documents available; activating an empty vector index.")
+
+        if errors:
+            self._emit(progress_callback, "failed", "Rebuild failed before staging vector writes.", percent=1.0)
+            return self._result(started_at, start_time, documents, eligible_documents, skipped_documents, total_chunks, None, warnings, errors, False, None)
+
+        try:
+            eligible_document_ids = [document.id for document in eligible_documents]
+            staging_collection = self.active_collection_provider.allocate_staging_collection_name()
+            self._emit(progress_callback, "stage", "Creating staging vector index.", percent=0.80)
+            self.index_service.vector_store.create_collection(staging_collection)
+            self._emit(progress_callback, "index", "Writing vectors into staging index.", percent=0.86)
+            index_summary = self.index_service.index_documents_to_collection(eligible_document_ids, staging_collection)
+            if index_summary.failed:
+                errors.append(IndexRebuildError("index", f"Vector index failed to write {index_summary.failed} vector(s)."))
+                abandoned_staging_cleaned = self._cleanup_staging(staging_collection, cleanup_warnings)
+                return self._result(
+                    started_at,
+                    start_time,
+                    documents,
+                    eligible_documents,
+                    skipped_documents,
+                    total_chunks,
+                    staging_collection,
+                    warnings,
+                    errors,
+                    False,
+                    index_summary,
+                    previous_active_collection=previous_active_collection,
+                    staging_collection=staging_collection,
+                    cleanup_warnings=cleanup_warnings,
+                    abandoned_staging_cleaned=abandoned_staging_cleaned,
+                )
+
+            expected_vector_records = index_summary.total_embeddings
+            actual_vector_records = self.index_service.indexed_record_count(staging_collection)
+            validation = self.index_service.validate_collection(staging_collection, eligible_document_ids, expected_vector_records)
+            if not validation.is_valid:
+                errors.append(IndexRebuildError("validate", validation_error_message(validation)))
+                abandoned_staging_cleaned = self._cleanup_staging(staging_collection, cleanup_warnings)
+                return self._result(
+                    started_at,
+                    start_time,
+                    documents,
+                    eligible_documents,
+                    skipped_documents,
+                    total_chunks,
+                    staging_collection,
+                    warnings,
+                    errors,
+                    False,
+                    index_summary,
+                    previous_active_collection=previous_active_collection,
+                    staging_collection=staging_collection,
+                    cleanup_warnings=cleanup_warnings,
+                    abandoned_staging_cleaned=abandoned_staging_cleaned,
+                    actual_vector_records=actual_vector_records,
+                )
+
+            successfully_indexed_document_ids = self.index_service.indexed_document_ids_for_collection(eligible_document_ids, staging_collection)
+            successfully_indexed_documents = len(successfully_indexed_document_ids)
+            missing_indexed_documents = sorted(set(eligible_document_ids) - successfully_indexed_document_ids)
+            if missing_indexed_documents:
+                errors.append(IndexRebuildError("index", "Vector index is incomplete for one or more eligible documents."))
+                abandoned_staging_cleaned = self._cleanup_staging(staging_collection, cleanup_warnings)
+                return self._result(
+                    started_at,
+                    start_time,
+                    documents,
+                    eligible_documents,
+                    skipped_documents,
+                    total_chunks,
+                    staging_collection,
+                    warnings,
+                    errors,
+                    False,
+                    index_summary,
+                    successfully_indexed_documents,
+                    previous_active_collection,
+                    staging_collection,
+                    cleanup_warnings=cleanup_warnings,
+                    abandoned_staging_cleaned=abandoned_staging_cleaned,
+                    actual_vector_records=actual_vector_records,
+                )
+
+            self._emit(progress_callback, "activate", "Activating staged vector index.", percent=0.95)
+            active_state = self.active_collection_provider.activate_collection(staging_collection, "fresh")
+            active_generation = active_state.active_generation
+            self._cleanup_obsolete_collections(cleanup_warnings)
+        except (RuntimeError, sqlite3.DatabaseError) as exc:
+            errors.append(IndexRebuildError("index", sanitize_rebuild_error(exc)))
+            if staging_collection:
+                abandoned_staging_cleaned = self._cleanup_staging(staging_collection, cleanup_warnings)
+            return self._result(
+                started_at,
+                start_time,
+                documents,
+                eligible_documents,
+                skipped_documents,
+                total_chunks,
+                staging_collection,
+                warnings,
+                errors,
+                False,
+                index_summary,
+                successfully_indexed_documents,
+                previous_active_collection,
+                staging_collection,
+                cleanup_warnings=cleanup_warnings,
+                abandoned_staging_cleaned=abandoned_staging_cleaned,
+                actual_vector_records=actual_vector_records,
+            )
+
+        self._emit(progress_callback, "complete", "Vector index rebuild completed with staging activation.", percent=1.0)
+        return self._result(
+            started_at,
+            start_time,
+            documents,
+            eligible_documents,
+            skipped_documents,
+            total_chunks,
+            staging_collection,
+            warnings,
+            errors,
+            True,
+            index_summary,
+            successfully_indexed_documents,
+            previous_active_collection,
+            staging_collection,
+            staging_collection,
+            active_generation,
+            cleanup_warnings,
+            False,
+            actual_vector_records,
+        )
+
+    def _rebuild_in_place_legacy(
+        self,
+        started_at: str,
+        start_time: datetime,
+        progress_callback: ProgressCallback | None,
+    ) -> IndexRebuildResult:
+        warnings: list[str] = []
+        errors: list[IndexRebuildError] = []
+        documents: list[DocumentRecord] = []
+        eligible_documents: list[DocumentRecord] = []
+        total_chunks = 0
+        index_summary: VectorIndexBuildSummary | None = None
+        collection_name: str | None = None
         successfully_indexed_documents = 0
 
         self._emit(progress_callback, "inspect", "Inspecting document library.", percent=0.05)
@@ -100,7 +313,6 @@ class IndexRebuildService:
         except (RuntimeError, sqlite3.DatabaseError) as exc:
             errors.append(IndexRebuildError("inspect", sanitize_rebuild_error(exc)))
             return self._result(started_at, start_time, documents, eligible_documents, 0, 0, None, warnings, errors, False, None)
-
         skipped_documents = len(documents) - len(eligible_documents)
         if not eligible_documents:
             warnings.append("No eligible documents available for indexing.")
@@ -108,6 +320,40 @@ class IndexRebuildService:
             return self._result(started_at, start_time, documents, eligible_documents, skipped_documents, 0, None, warnings, errors, False, None)
 
         self._emit(progress_callback, "prepare", "Preparing eligible documents.", completed=0, total=len(eligible_documents), percent=0.12)
+        total_chunks = self._prepare_documents(eligible_documents, errors, progress_callback)
+        if errors:
+            self._emit(progress_callback, "failed", "Rebuild failed before writing the vector index.", percent=1.0)
+            return self._result(started_at, start_time, documents, eligible_documents, skipped_documents, total_chunks, collection_name, warnings, errors, False, index_summary)
+
+        try:
+            self._emit(progress_callback, "index", "Writing vector index.", percent=0.85)
+            eligible_document_ids = [document.id for document in eligible_documents]
+            index_summary = self.index_service.index_documents(eligible_document_ids)
+            collection_name = index_summary.collection_name
+            if index_summary.failed:
+                errors.append(IndexRebuildError("index", f"Vector index failed to write {index_summary.failed} vector(s)."))
+                return self._result(started_at, start_time, documents, eligible_documents, skipped_documents, total_chunks, collection_name, warnings, errors, False, index_summary)
+            successfully_indexed_documents = len(self.index_service.indexed_document_ids(eligible_document_ids))
+            missing_indexed_documents = sorted(set(eligible_document_ids) - self.index_service.indexed_document_ids(eligible_document_ids))
+            if missing_indexed_documents:
+                errors.append(IndexRebuildError("index", "Vector index is incomplete for one or more eligible documents."))
+                return self._result(started_at, start_time, documents, eligible_documents, skipped_documents, total_chunks, collection_name, warnings, errors, False, index_summary, successfully_indexed_documents)
+            self._emit(progress_callback, "finalize", "Finalizing index state.", percent=0.95)
+            self.index_state_service.mark_index_fresh()
+        except (RuntimeError, sqlite3.DatabaseError) as exc:
+            errors.append(IndexRebuildError("index", sanitize_rebuild_error(exc)))
+            return self._result(started_at, start_time, documents, eligible_documents, skipped_documents, total_chunks, collection_name, warnings, errors, False, index_summary, successfully_indexed_documents)
+
+        self._emit(progress_callback, "complete", "Vector index rebuild completed.", percent=1.0)
+        return self._result(started_at, start_time, documents, eligible_documents, skipped_documents, total_chunks, collection_name, warnings, errors, True, index_summary, successfully_indexed_documents)
+
+    def _prepare_documents(
+        self,
+        eligible_documents: list[DocumentRecord],
+        errors: list[IndexRebuildError],
+        progress_callback: ProgressCallback | None,
+    ) -> int:
+        total_chunks = 0
         for index, document in enumerate(eligible_documents, start=1):
             try:
                 self._emit(
@@ -132,106 +378,10 @@ class IndexRebuildService:
                 )
                 embedding_summary = self.embedding_service.generate_for_document(document.id, include_stale=True)
                 if embedding_summary.failed_chunks:
-                    errors.append(
-                        IndexRebuildError(
-                            "embed",
-                            f"Embedding generation failed for {embedding_summary.failed_chunks} chunk(s).",
-                            document.id,
-                        )
-                    )
+                    errors.append(IndexRebuildError("embed", f"Embedding generation failed for {embedding_summary.failed_chunks} chunk(s).", document.id))
             except (RuntimeError, ValueError, OSError, sqlite3.DatabaseError) as exc:
                 errors.append(IndexRebuildError("document", sanitize_rebuild_error(exc), document.id))
-
-        if errors:
-            self._emit(progress_callback, "failed", "Rebuild failed before writing the vector index.", percent=1.0)
-            return self._result(
-                started_at,
-                start_time,
-                documents,
-                eligible_documents,
-                skipped_documents,
-                total_chunks,
-                collection_name,
-                warnings,
-                errors,
-                False,
-                index_summary,
-            )
-
-        try:
-            self._emit(progress_callback, "index", "Writing vector index.", percent=0.85)
-            eligible_document_ids = [document.id for document in eligible_documents]
-            index_summary = self.index_service.index_documents(eligible_document_ids)
-            collection_name = index_summary.collection_name
-            if index_summary.failed:
-                errors.append(IndexRebuildError("index", f"Vector index failed to write {index_summary.failed} vector(s)."))
-                return self._result(
-                    started_at,
-                    start_time,
-                    documents,
-                    eligible_documents,
-                    skipped_documents,
-                    total_chunks,
-                    collection_name,
-                    warnings,
-                    errors,
-                    False,
-                    index_summary,
-                    successfully_indexed_documents,
-                )
-            successfully_indexed_document_ids = self.index_service.indexed_document_ids(eligible_document_ids)
-            successfully_indexed_documents = len(successfully_indexed_document_ids)
-            missing_indexed_documents = sorted(set(eligible_document_ids) - successfully_indexed_document_ids)
-            if missing_indexed_documents:
-                errors.append(IndexRebuildError("index", "Vector index is incomplete for one or more eligible documents."))
-                return self._result(
-                    started_at,
-                    start_time,
-                    documents,
-                    eligible_documents,
-                    skipped_documents,
-                    total_chunks,
-                    collection_name,
-                    warnings,
-                    errors,
-                    False,
-                    index_summary,
-                    successfully_indexed_documents,
-                )
-            self._emit(progress_callback, "finalize", "Finalizing index state.", percent=0.95)
-            self.index_state_service.mark_index_fresh()
-        except (RuntimeError, sqlite3.DatabaseError) as exc:
-            errors.append(IndexRebuildError("index", sanitize_rebuild_error(exc)))
-            return self._result(
-                started_at,
-                start_time,
-                documents,
-                eligible_documents,
-                skipped_documents,
-                total_chunks,
-                collection_name,
-                warnings,
-                errors,
-                False,
-                index_summary,
-                successfully_indexed_documents,
-            )
-
-        self._emit(progress_callback, "complete", "Vector index rebuild completed.", percent=1.0)
-        return self._result(
-            started_at,
-            start_time,
-            documents,
-            eligible_documents,
-            skipped_documents,
-            total_chunks,
-            collection_name,
-            warnings,
-            errors,
-            True,
-            index_summary,
-            successfully_indexed_documents,
-        )
+        return total_chunks
 
     def _result(
         self,
@@ -247,10 +397,18 @@ class IndexRebuildService:
         index_marked_fresh: bool,
         index_summary: VectorIndexBuildSummary | None,
         successfully_indexed_documents: int = 0,
+        previous_active_collection: str | None = None,
+        staging_collection: str | None = None,
+        activated_collection: str | None = None,
+        active_generation: int = 0,
+        cleanup_warnings: list[str] | None = None,
+        abandoned_staging_cleaned: bool = False,
+        actual_vector_records: int = 0,
     ) -> IndexRebuildResult:
         completed_at = utc_now_iso()
         elapsed_seconds = max(0.0, (datetime.now(UTC) - start_time).total_seconds())
         success = not errors and index_marked_fresh
+        expected_vector_records = index_summary.total_embeddings if index_summary else total_chunks
         return IndexRebuildResult(
             success=success,
             started_at=started_at,
@@ -269,7 +427,38 @@ class IndexRebuildService:
             errors=tuple(errors),
             index_marked_fresh=index_marked_fresh,
             index_summary=index_summary,
+            previous_active_collection=previous_active_collection,
+            staging_collection=staging_collection,
+            activated_collection=activated_collection,
+            active_generation=active_generation,
+            expected_documents=len(eligible_documents),
+            actual_indexed_documents=successfully_indexed_documents if success else 0,
+            expected_vector_records=expected_vector_records,
+            actual_vector_records=actual_vector_records if actual_vector_records else (expected_vector_records if success else 0),
+            activation_success=bool(success and activated_collection),
+            cleanup_warnings=tuple(cleanup_warnings or ()),
+            abandoned_staging_cleaned=abandoned_staging_cleaned,
         )
+
+    def _cleanup_staging(self, staging_collection: str, cleanup_warnings: list[str]) -> bool:
+        try:
+            self.index_service.vector_store.delete_collection(staging_collection)
+            return True
+        except RuntimeError as exc:
+            cleanup_warnings.append(sanitize_rebuild_error(exc))
+            return False
+
+    def _cleanup_obsolete_collections(self, cleanup_warnings: list[str]) -> None:
+        if self.active_collection_provider is None:
+            return
+        protected = self.active_collection_provider.protected_collection_names()
+        for collection_name in self.index_service.vector_store.list_collection_names():
+            if not is_managed_collection_name(collection_name) or collection_name in protected:
+                continue
+            try:
+                self.index_service.vector_store.delete_collection(collection_name)
+            except RuntimeError as exc:
+                cleanup_warnings.append(sanitize_rebuild_error(exc))
 
     def _emit(
         self,
@@ -282,6 +471,23 @@ class IndexRebuildService:
     ) -> None:
         if progress_callback:
             progress_callback(IndexRebuildProgress(stage, message, completed, total, percent))
+
+
+def validation_error_message(report: VectorValidationReport) -> str:
+    parts = []
+    if report.missing_vectors:
+        parts.append(f"missing vectors: {len(report.missing_vectors)}")
+    if report.orphan_vectors:
+        parts.append(f"unexpected vectors: {len(report.orphan_vectors)}")
+    if report.dimension_mismatches:
+        parts.append(f"dimension mismatches: {len(report.dimension_mismatches)}")
+    if report.provider_mismatches:
+        parts.append(f"provider mismatches: {len(report.provider_mismatches)}")
+    if report.model_mismatches:
+        parts.append(f"model mismatches: {len(report.model_mismatches)}")
+    if report.collection_identity_mismatches:
+        parts.append("collection identity mismatch")
+    return "Staging vector index validation failed (" + ", ".join(parts or ["unknown issue"]) + ")."
 
 
 def sanitize_rebuild_error(exc: BaseException) -> str:

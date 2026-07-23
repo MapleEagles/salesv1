@@ -23,13 +23,13 @@ class VectorStore(Protocol):
     def delete_index(self) -> None:
         ...
 
-    def index_embeddings(self, records: list[VectorRecord]) -> int:
+    def index_embeddings(self, records: list[VectorRecord], collection_name: str | None = None) -> int:
         ...
 
-    def delete_embeddings(self, chunk_ids: list[str]) -> int:
+    def delete_embeddings(self, chunk_ids: list[str], collection_name: str | None = None) -> int:
         ...
 
-    def update_embedding(self, record: VectorRecord) -> None:
+    def update_embedding(self, record: VectorRecord, collection_name: str | None = None) -> None:
         ...
 
     def search(self, embedding: tuple[float, ...], top_k: int) -> list[VectorSearchResult]:
@@ -48,6 +48,18 @@ class VectorStore(Protocol):
         ...
 
     def delete_collection(self, collection_name: str) -> None:
+        ...
+
+    def create_collection(self, collection_name: str) -> None:
+        ...
+
+    def count_collection(self, collection_name: str) -> int:
+        ...
+
+    def search_collection(self, collection_name: str, embedding: tuple[float, ...], top_k: int) -> list[VectorSearchResult]:
+        ...
+
+    def list_collection_names(self) -> list[str]:
         ...
 
 

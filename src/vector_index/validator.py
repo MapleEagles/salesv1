@@ -3,6 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from src.database import connect_database
+from src.vector_index.active_collection import is_managed_collection_name
 from src.vector_index.config import build_collection_name
 from src.vector_index.models import EmbeddingProfile
 from src.vector_index.models import VectorValidationReport
@@ -50,7 +51,7 @@ class VectorIndexValidator:
                 provider_mismatches.append(chunk_id)
             if actual_metadata.get("model") != expected_metadata["model"]:
                 model_mismatches.append(chunk_id)
-            if statistics.collection_name != expected_collection_name:
+            if statistics.collection_name != expected_collection_name and not is_managed_collection_name(statistics.collection_name):
                 collection_identity_mismatches.append(chunk_id)
 
         return VectorValidationReport(

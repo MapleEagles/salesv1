@@ -13,6 +13,7 @@ from src.vector_index.models import (
     VectorIndexBuildSummary,
     VectorIndexNotReadyError,
     VectorIndexStatistics,
+    VectorValidationReport,
     VectorIndexSyncStatus,
     VectorMetadata,
     VectorRecord,
@@ -45,6 +46,26 @@ class IndexService:
 
     def index_documents(self, document_ids: Sequence[str]) -> VectorIndexBuildSummary:
         return self._index_embeddings(self._embedding_rows(document_ids=document_ids), delete_orphans=True)
+
+    def index_documents_to_collection(
+        self,
+        document_ids: Sequence[str],
+        collection_name: str,
+    ) -> VectorIndexBuildSummary:
+        return self._index_embeddings(
+            self._embedding_rows(document_ids=document_ids),
+            delete_orphans=True,
+            collection_name=collection_name,
+            force_all=True,
+        )
+
+    def index_all_to_collection(self, collection_name: str) -> VectorIndexBuildSummary:
+        return self._index_embeddings(
+            self._embedding_rows(),
+            delete_orphans=True,
+            collection_name=collection_name,
+            force_all=True,
+        )
 
     def rebuild_stale(self) -> VectorIndexBuildSummary:
         return self._index_embeddings(self._embedding_rows(), delete_orphans=True, stale_only=True)
@@ -102,13 +123,67 @@ class IndexService:
         return self.vector_store.statistics()
 
     def indexed_document_ids(self, document_ids: Sequence[str]) -> set[str]:
+        return self.indexed_document_ids_for_collection(document_ids, self.vector_store.collection_name)
+
+    def indexed_document_ids_for_collection(self, document_ids: Sequence[str], collection_name: str) -> set[str]:
         expected = set(document_ids)
-        metadata_by_chunk_id = self.vector_store.statistics().metadata_by_chunk_id
+        metadata_by_chunk_id = self.vector_store.statistics_for_collection(collection_name).metadata_by_chunk_id
         return {
             str(metadata["document_id"])
             for metadata in metadata_by_chunk_id.values()
             if metadata.get("document_id") in expected
         }
+
+    def indexed_record_count(self, collection_name: str) -> int:
+        return self.vector_store.count_collection(collection_name)
+
+    def validate_collection(
+        self,
+        collection_name: str,
+        expected_document_ids: Sequence[str],
+        expected_embedding_count: int,
+    ) -> VectorValidationReport:
+        expected_records = self._records_from_rows(self._embedding_rows(document_ids=expected_document_ids))
+        expected_chunk_ids = {record.chunk_id for record in expected_records}
+        statistics = self.vector_store.statistics_for_collection(collection_name)
+        metadata_by_chunk_id = statistics.metadata_by_chunk_id
+        missing_vectors = sorted(expected_chunk_ids - set(metadata_by_chunk_id))
+        orphan_vectors = sorted(set(metadata_by_chunk_id) - expected_chunk_ids)
+        disabled_document_ids = set(expected_document_ids) - {document.id for document in self._enabled_documents(expected_document_ids)}
+        unexpected_disabled = sorted(
+            str(metadata.get("document_id"))
+            for metadata in metadata_by_chunk_id.values()
+            if metadata.get("document_id") in disabled_document_ids
+        )
+        dimension_mismatches: list[str] = []
+        provider_mismatches: list[str] = []
+        model_mismatches: list[str] = []
+        malformed_metadata: list[str] = []
+        expected_by_chunk_id = {record.chunk_id: record for record in expected_records}
+        for chunk_id, record in expected_by_chunk_id.items():
+            metadata = metadata_by_chunk_id.get(chunk_id)
+            if metadata is None:
+                continue
+            for field in ("chunk_id", "document_id", "provider", "model", "content_hash", "dimension"):
+                if field not in metadata:
+                    malformed_metadata.append(chunk_id)
+                    break
+            if int(metadata.get("dimension", 0)) != len(record.embedding):
+                dimension_mismatches.append(chunk_id)
+            if metadata.get("provider") != record.provider:
+                provider_mismatches.append(chunk_id)
+            if metadata.get("model") != record.model:
+                model_mismatches.append(chunk_id)
+        record_count_mismatch = ["record_count"] if statistics.total_vectors != expected_embedding_count else []
+        return VectorValidationReport(
+            duplicate_vectors=[],
+            missing_vectors=missing_vectors,
+            dimension_mismatches=sorted(set(dimension_mismatches)),
+            orphan_vectors=sorted(set(orphan_vectors + unexpected_disabled + record_count_mismatch)),
+            provider_mismatches=sorted(set(provider_mismatches)),
+            model_mismatches=sorted(set(model_mismatches)),
+            collection_identity_mismatches=[] if statistics.collection_name == collection_name else ["collection_name"],
+        )
 
     def legacy_status(self) -> LegacyCollectionStatus:
         legacy_name = self.config.base_collection_name
@@ -181,16 +256,24 @@ class IndexService:
         rows: list[sqlite3.Row],
         delete_orphans: bool,
         stale_only: bool = False,
+        collection_name: str | None = None,
+        force_all: bool = False,
     ) -> VectorIndexBuildSummary:
         self.initialize()
-        self.vector_store.create_index()
+        target_collection_name = collection_name or self.vector_store.collection_name
+        if collection_name:
+            self._create_collection(target_collection_name)
+        else:
+            self.vector_store.create_index()
         records = self._records_from_rows(rows)
-        metadata_by_chunk_id = self.vector_store.statistics().metadata_by_chunk_id
+        metadata_by_chunk_id = self.vector_store.statistics_for_collection(target_collection_name).metadata_by_chunk_id
         to_index: list[VectorRecord] = []
         skipped_valid = reindexed_stale = 0
         for record in records:
             metadata = metadata_by_chunk_id.get(record.chunk_id)
-            if metadata is None:
+            if force_all:
+                to_index.append(record)
+            elif metadata is None:
                 if not stale_only:
                     to_index.append(record)
             elif self._is_stale(record, metadata):
@@ -206,9 +289,9 @@ class IndexService:
             fresh = [record for record in batch if record.chunk_id not in metadata_by_chunk_id]
             stale = [record for record in batch if record.chunk_id in metadata_by_chunk_id]
             try:
-                indexed += self.vector_store.index_embeddings(fresh)
+                indexed += self._index_records(fresh, target_collection_name)
                 for record in stale:
-                    self.vector_store.update_embedding(record)
+                    self._update_record(record, target_collection_name)
                     indexed += 1
             except RuntimeError:
                 failed += len(batch)
@@ -216,10 +299,10 @@ class IndexService:
 
         deleted_orphans = 0
         if delete_orphans and failed == 0:
-            deleted_orphans = self._delete_removed_vectors_for_records(records)
+            deleted_orphans = self._delete_removed_vectors_for_records(records, target_collection_name)
 
         return VectorIndexBuildSummary(
-            collection_name=self.vector_store.statistics().collection_name,
+            collection_name=target_collection_name,
             total_embeddings=len(records),
             indexed=indexed,
             skipped_valid=skipped_valid,
@@ -228,10 +311,45 @@ class IndexService:
             failed=failed,
         )
 
-    def _delete_removed_vectors_for_records(self, records: list[VectorRecord]) -> int:
+    def _delete_removed_vectors_for_records(self, records: list[VectorRecord], collection_name: str | None = None) -> int:
+        target_collection_name = collection_name or self.vector_store.collection_name
         embeddings = {record.chunk_id for record in records}
-        indexed_ids = set(self.vector_store.statistics().metadata_by_chunk_id)
-        return self.vector_store.delete_embeddings(sorted(indexed_ids - embeddings))
+        indexed_ids = set(self.vector_store.statistics_for_collection(target_collection_name).metadata_by_chunk_id)
+        return self._delete_records(sorted(indexed_ids - embeddings), target_collection_name)
+
+    def _create_collection(self, collection_name: str) -> None:
+        try:
+            self.vector_store.create_collection(collection_name)
+        except AttributeError:
+            self.vector_store.create_index()
+
+    def _index_records(self, records: list[VectorRecord], collection_name: str) -> int:
+        try:
+            return self.vector_store.index_embeddings(records, collection_name)
+        except TypeError:
+            return self.vector_store.index_embeddings(records)
+
+    def _update_record(self, record: VectorRecord, collection_name: str) -> None:
+        try:
+            self.vector_store.update_embedding(record, collection_name)
+        except TypeError:
+            self.vector_store.update_embedding(record)
+
+    def _delete_records(self, chunk_ids: list[str], collection_name: str) -> int:
+        try:
+            return self.vector_store.delete_embeddings(chunk_ids, collection_name)
+        except TypeError:
+            return self.vector_store.delete_embeddings(chunk_ids)
+
+    def _enabled_documents(self, document_ids: Sequence[str]) -> list[sqlite3.Row]:
+        if not document_ids:
+            return []
+        placeholders = ", ".join("?" for _ in document_ids)
+        with connect_database(self.database_path) as connection:
+            return connection.execute(
+                f"SELECT id FROM documents WHERE id IN ({placeholders}) AND is_enabled = 1",
+                list(document_ids),
+            ).fetchall()
 
     def _embedding_rows(
         self,

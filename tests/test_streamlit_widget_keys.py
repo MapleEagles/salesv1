@@ -825,6 +825,22 @@ def test_vector_index_successful_build_marks_fresh() -> None:
     assert "index_state_service.mark_index_fresh()" not in vector_source
 
 
+def test_vector_index_static_ui_mentions_staging_and_preserved_active_index() -> None:
+    source = APP_PATH.read_text(encoding="utf-8")
+    module = ast.parse(source)
+    result_source = ast.get_source_segment(source, function_node(module, "render_index_rebuild_result"))
+    guard_source = ast.get_source_segment(source, function_node(module, "run_index_rebuild_with_session_guard"))
+
+    assert result_source is not None
+    assert guard_source is not None
+    assert "staging activation" in result_source
+    assert "previous active index was preserved" in result_source
+    assert "staging collection" in result_source
+    assert "Activated generation" in result_source
+    assert "Post-activation cleanup warning" in result_source
+    assert "completed from staging" in guard_source
+
+
 def test_document_library_contains_explicit_rebuild_control() -> None:
     source = APP_PATH.read_text(encoding="utf-8")
     module = ast.parse(source)

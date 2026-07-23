@@ -65,6 +65,7 @@ from src.rag.service import AnswerGenerationStageError, PromptBuildStageError, R
 from src.retrieval.models import DEFAULT_TITLE_WEIGHT, RetrievalQuery, RetrievalResult, RetrievalValidationReport, RetrievedChunk
 from src.retrieval.retriever import Retriever
 from src.retrieval.validator import RetrievalValidator
+from src.vector_index.active_collection import ActiveCollectionProvider
 from src.vector_index.chroma_store import ChromaVectorStore
 from src.vector_index.config import get_vector_index_config
 from src.vector_index.index_service import IndexService
@@ -203,6 +204,8 @@ def render_index_status_indicator(status: IndexStalenessStatus) -> None:
         st.warning(f"Vector index may be out of date because the document library changed.{details} Go to Vector Index and rebuild the index.")
     else:
         message = "Vector index is up to date."
+        if status.active_generation:
+            message += f" Active generation: {status.active_generation}."
         if status.last_indexed_at:
             message += f" Last indexed at: {status.last_indexed_at}."
         st.success(message)
@@ -251,9 +254,9 @@ def run_index_rebuild_with_session_guard(rebuild_service: IndexRebuildService) -
         result = execute_index_rebuild(rebuild_service)
         st.session_state["index_rebuild_last_result"] = result
         if result.success:
-            st.success("Vector index rebuild completed. Index status is fresh.")
+            st.success("Vector index rebuild completed from staging. Index status is fresh.")
         else:
-            st.error("Last rebuild failed. The previous stale state has been preserved.")
+            st.error("Last rebuild failed. The previous active index was preserved.")
         return result
     finally:
         st.session_state["index_rebuild_in_progress"] = False
@@ -283,9 +286,9 @@ def render_index_rebuild_last_result() -> None:
 def render_index_rebuild_result(result: IndexRebuildResult) -> None:
     st.subheader("Last Rebuild Result")
     if result.success:
-        st.success("Vector index is up to date.")
+        st.success("Vector index is up to date after staging activation.")
     else:
-        st.error("Last rebuild failed. The previous stale state has been preserved.")
+        st.error("Last rebuild failed. The previous active index was preserved.")
     col1, col2, col3, col4 = st.columns(4)
     col1.metric("Documents discovered", result.total_documents_discovered)
     col2.metric("Documents indexed", result.successfully_indexed_documents)
@@ -295,15 +298,28 @@ def render_index_rebuild_result(result: IndexRebuildResult) -> None:
     col5.metric("Chunks built", result.total_chunks)
     col6.metric("Duration", f"{result.elapsed_seconds:.1f}s")
     col7.metric("Index status", "Fresh" if result.index_marked_fresh else "Stale")
+    gen1, gen2, gen3 = st.columns(3)
+    gen1.metric("Previous generation", result.active_generation - 1 if result.activation_success else result.active_generation)
+    gen2.metric("Activated generation", result.active_generation if result.activation_success else "Not activated")
+    gen3.metric("Activation", "Committed" if result.activation_success else "Not committed")
     st.write(
         {
             "embedding provider": result.embedding_provider,
             "embedding model": result.embedding_model,
-            "collection": result.collection_name or "",
+            "staging collection": result.staging_collection or "",
+            "activated collection": result.activated_collection or "",
+            "previous active collection": result.previous_active_collection or "",
             "started at": result.started_at,
             "completed at": result.completed_at,
+            "expected documents": result.expected_documents,
+            "actual indexed documents": result.actual_indexed_documents,
+            "expected vector records": result.expected_vector_records,
+            "actual vector records": result.actual_vector_records,
+            "abandoned staging cleaned": result.abandoned_staging_cleaned,
         }
     )
+    if result.cleanup_warnings:
+        st.warning("Post-activation cleanup warning: " + " | ".join(result.cleanup_warnings))
     if result.index_summary:
         with st.expander("Vector write summary", expanded=False):
             st.write(
@@ -999,6 +1015,7 @@ def render_vector_index(
         status = index_service.sync_status()
         statistics = index_service.statistics()
         legacy_status = index_service.legacy_status()
+        index_status = index_state_service.get_index_status()
         report = VectorIndexValidator(
             index_service.database_path,
             index_service.vector_store,
@@ -1018,6 +1035,7 @@ def render_vector_index(
         {
             "base collection name": status.base_collection_name,
             "active physical collection": status.collection_name,
+            "active generation": index_status.active_generation,
             "provider": status.provider,
             "model": status.model,
             "dimension": status.dimension,
@@ -1069,7 +1087,7 @@ def render_vector_index(
     if summary:
         st.write(
             {
-                "collection": summary.collection_name,
+                "staging or active collection": summary.collection_name,
                 "total embeddings": summary.total_embeddings,
                 "indexed": summary.indexed,
                 "skipped valid": summary.skipped_valid,
@@ -2391,7 +2409,9 @@ def main() -> None:
         model=embedding_service.provider.model_name(),
         dimension=embedding_service.provider.dimension(),
     )
-    vector_store = ChromaVectorStore(settings.chroma_dir, embedding_profile, vector_index_config)
+    active_collection_provider = ActiveCollectionProvider(database_path)
+    vector_store = ChromaVectorStore(settings.chroma_dir, embedding_profile, vector_index_config, active_collection_provider)
+    vector_store.initialize_active_collection_state()
     index_service = IndexService(
         database_path=database_path,
         vector_store=vector_store,
@@ -2405,6 +2425,7 @@ def main() -> None:
         embedding_service=embedding_service,
         index_service=index_service,
         index_state_service=index_state_service,
+        active_collection_provider=active_collection_provider,
     )
     chat_service = ChatService(ChatRepository(database_path))
     retriever = Retriever(
