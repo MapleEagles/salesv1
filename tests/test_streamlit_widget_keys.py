@@ -17,6 +17,7 @@ KEYED_WIDGETS = {
     "checkbox",
     "slider",
     "file_uploader",
+    "chat_input",
 }
 
 
@@ -241,6 +242,123 @@ def test_rag_debug_navigation_option_exists() -> None:
         isinstance(child, ast.Constant) and child.value == "RAG Debug"
         for child in ast.walk(main_node)
     )
+
+
+def test_chat_workspace_navigation_option_exists() -> None:
+    module = ast.parse(APP_PATH.read_text(encoding="utf-8"))
+    main_node = function_node(module, "main")
+
+    assert any(
+        isinstance(child, ast.Constant) and child.value == "Chat Workspace"
+        for child in ast.walk(main_node)
+    )
+
+
+def test_chat_workspace_uses_streamlit_chat_elements() -> None:
+    module = ast.parse(APP_PATH.read_text(encoding="utf-8"))
+    chat_workspace = function_node(module, "render_chat_workspace")
+
+    assert streamlit_calls(chat_workspace, "chat_input")
+    assert streamlit_calls(function_node(module, "render_chat_workspace_message"), "chat_message")
+
+
+def test_chat_workspace_widgets_have_unique_explicit_keys() -> None:
+    module = ast.parse(APP_PATH.read_text(encoding="utf-8"))
+    chat_workspace = function_node(module, "render_chat_workspace")
+    keys: list[str] = []
+    missing_lines: list[int] = []
+    for call in widget_calls(chat_workspace):
+        key = key_value(call)
+        if key is None:
+            missing_lines.append(call.lineno)
+        elif key != "dynamic":
+            keys.append(key)
+
+    assert missing_lines == []
+    assert len(keys) == len(set(keys))
+    assert all(key.startswith("chat_workspace_") for key in keys)
+
+
+def test_chat_workspace_uses_required_session_state_keys() -> None:
+    source = APP_PATH.read_text(encoding="utf-8")
+    module = ast.parse(source)
+    chat_source = ast.get_source_segment(source, function_node(module, "render_chat_workspace"))
+    helper_source = ast.get_source_segment(source, function_node(module, "ensure_chat_workspace_conversation"))
+
+    assert chat_source is not None
+    assert helper_source is not None
+    assert "CHAT_MESSAGES_KEY" in chat_source
+    assert "CHAT_IN_PROGRESS_KEY" in chat_source
+    assert "CHAT_ACTIVE_CONVERSATION_ID_KEY" in helper_source
+    assert "initialize_chat_workspace_state(st.session_state)" in chat_source
+
+
+def test_chat_workspace_calls_only_rag_service_for_answers() -> None:
+    source = APP_PATH.read_text(encoding="utf-8")
+    module = ast.parse(source)
+    chat_workspace = function_node(module, "render_chat_workspace")
+    chat_source = ast.get_source_segment(source, chat_workspace)
+
+    assert chat_source is not None
+    assert "rag_service.run(" in chat_source
+    assert ".retrieve(" not in chat_source
+    assert "OpenAI(" not in chat_source
+    assert "index_all_documents(" not in chat_source
+    assert "run_index_rebuild" not in chat_source
+
+
+def test_chat_workspace_has_persistent_conversation_controls() -> None:
+    source = APP_PATH.read_text(encoding="utf-8")
+    module = ast.parse(source)
+    controls_source = ast.get_source_segment(source, function_node(module, "render_chat_conversation_controls"))
+
+    assert controls_source is not None
+    assert "New Conversation" in controls_source
+    assert "Select conversation" in controls_source
+    assert "Rename selected conversation" in controls_source
+    assert "Rename Conversation" in controls_source
+    assert "Delete selected conversation" in controls_source
+    assert "I understand this deletes only this conversation and its messages." in controls_source
+    assert "Clear Messages for Current Conversation" in controls_source
+
+
+def test_chat_workspace_history_selection_does_not_call_rag() -> None:
+    source = APP_PATH.read_text(encoding="utf-8")
+    module = ast.parse(source)
+    controls_source = ast.get_source_segment(source, function_node(module, "render_chat_conversation_controls"))
+
+    assert controls_source is not None
+    assert "rag_service.run(" not in controls_source
+    assert ".retrieve(" not in controls_source
+    assert "OpenAI(" not in controls_source
+
+
+def test_app_contains_no_direct_chat_sql() -> None:
+    source = APP_PATH.read_text(encoding="utf-8")
+
+    assert "SELECT " not in source
+    assert "INSERT INTO chat_" not in source
+    assert "UPDATE chat_" not in source
+    assert "DELETE FROM chat_" not in source
+
+
+def test_chat_workspace_rejects_blank_before_rag_call() -> None:
+    source = APP_PATH.read_text(encoding="utf-8")
+    module = ast.parse(source)
+    chat_source = ast.get_source_segment(source, function_node(module, "render_chat_workspace"))
+
+    assert chat_source is not None
+    assert "normalize_chat_question(submitted_text)" in chat_source
+    assert chat_source.index("normalize_chat_question(submitted_text)") < chat_source.index("rag_service.run(")
+
+
+def test_chat_workspace_passes_generation_model_to_rag_request() -> None:
+    source = APP_PATH.read_text(encoding="utf-8")
+    module = ast.parse(source)
+    chat_source = ast.get_source_segment(source, function_node(module, "render_chat_workspace"))
+
+    assert chat_source is not None
+    assert "RAGRequest(query=cleaned_question, model=default_model)" in chat_source
 
 
 def test_rag_debug_widgets_have_unique_explicit_keys() -> None:

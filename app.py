@@ -7,7 +7,20 @@ import time
 
 import streamlit as st
 
-from src.config import get_settings, initialize_data_directories
+from src.config import Settings, get_settings, initialize_data_directories
+from src.chat import (
+    CHAT_ACTIVE_CONVERSATION_ID_KEY,
+    CHAT_IN_PROGRESS_KEY,
+    CHAT_MESSAGES_KEY,
+    build_chat_answer_display,
+    evaluate_chat_workspace_readiness,
+    initialize_chat_workspace_state,
+    normalize_chat_question,
+)
+from src.chat.models import ChatAnswerDisplay, ChatConversation, ChatWorkspaceMessage
+from src.chat.models import ChatSourceSummary
+from src.chat.repository import ChatRepository
+from src.chat.service import ChatService, ChatServiceError, ChatValidationError
 from src.database import get_database_path
 from src.documents.lifecycle_service import DocumentLifecycleResult, DocumentLifecycleService
 from src.documents.upload_service import DocumentUploadService, UploadBatchResult, UploadCandidate
@@ -1355,6 +1368,255 @@ def clean_ui_error(exc: BaseException) -> str:
     return message
 
 
+def render_chat_workspace(
+    rag_service: RAGService,
+    chat_service: ChatService,
+    index_service: IndexService,
+    index_state_service: IndexStateService,
+    settings: Settings,
+    default_model: str,
+) -> None:
+    st.header("Chat Workspace")
+    st.caption("Grounded chat with persistent local SQLite history. Answers are generated only through the existing RAG service and cited evidence.")
+    initialize_chat_workspace_state(st.session_state)
+    try:
+        active_conversation = ensure_chat_workspace_conversation(chat_service)
+    except RuntimeError as exc:
+        st.error(clean_ui_error(exc))
+        return
+
+    index_status = index_state_service.get_index_status()
+    render_index_status_indicator(index_status)
+    vector_count = safe_vector_count(index_service)
+    readiness = evaluate_chat_workspace_readiness(
+        vector_count=vector_count,
+        api_configured=settings.openai_api_configured,
+        generation_model=default_model,
+        embedding_model=settings.openai_embedding_model,
+    )
+
+    col1, col2, col3 = st.columns(3)
+    col1.metric("Indexed vectors", vector_count)
+    col2.metric("Index state", "Stale" if index_status.stale else "Fresh")
+    col3.metric("Generation model", default_model or "Not configured")
+
+    if index_status.stale:
+        st.warning("The vector index is marked stale. You can still ask questions, but sources may not reflect the latest document changes.")
+    for message in readiness.messages:
+        st.error(message)
+
+    try:
+        active_conversation = render_chat_conversation_controls(chat_service, active_conversation)
+        st.session_state[CHAT_MESSAGES_KEY] = chat_service.load_conversation(active_conversation.id)
+    except RuntimeError as exc:
+        st.error(clean_ui_error(exc))
+        return
+
+    messages = st.session_state[CHAT_MESSAGES_KEY]
+    if not messages:
+        st.info("Try asking a specific product, process, or troubleshooting question. The assistant will not answer without retrieved evidence.")
+
+    for message in messages:
+        render_chat_workspace_message(message)
+
+    submitted_text = st.chat_input(
+        "Ask a grounded question about your indexed documents",
+        key="chat_workspace_input",
+        disabled=not readiness.can_submit or bool(st.session_state[CHAT_IN_PROGRESS_KEY]),
+        submit_mode="disable",
+    )
+    if submitted_text is None:
+        return
+
+    try:
+        cleaned_question = normalize_chat_question(submitted_text)
+    except ValueError as exc:
+        st.warning(clean_ui_error(exc))
+        return
+
+    try:
+        chat_service.append_user_message(active_conversation.id, cleaned_question)
+    except RuntimeError as exc:
+        st.error(clean_ui_error(exc))
+        return
+    with st.chat_message("user"):
+        st.markdown(cleaned_question)
+
+    st.session_state[CHAT_IN_PROGRESS_KEY] = True
+    try:
+        with st.chat_message("assistant"):
+            with st.spinner("Retrieving evidence and generating a grounded answer..."):
+                result = rag_service.run(RAGRequest(query=cleaned_question, model=default_model))
+                display = build_chat_answer_display(result)
+            render_chat_answer(display)
+        chat_service.append_assistant_message(active_conversation.id, cleaned_question, display)
+        st.session_state[CHAT_MESSAGES_KEY] = chat_service.load_conversation(active_conversation.id)
+    except (RetrievalStageError, PromptBuildStageError, AnswerGenerationStageError) as exc:
+        error_message = clean_ui_error(exc.__cause__ or exc)
+        with st.chat_message("assistant"):
+            st.error(error_message)
+        persist_chat_error_safely(chat_service, active_conversation.id, cleaned_question, error_message)
+    except (RuntimeError, ValueError) as exc:
+        error_message = clean_ui_error(exc)
+        with st.chat_message("assistant"):
+            st.error(error_message)
+        persist_chat_error_safely(chat_service, active_conversation.id, cleaned_question, error_message)
+    finally:
+        st.session_state[CHAT_IN_PROGRESS_KEY] = False
+
+
+def persist_chat_error_safely(chat_service: ChatService, conversation_id: str, question: str, error_message: str) -> None:
+    try:
+        chat_service.append_error_message(conversation_id, question, error_message)
+        st.session_state[CHAT_MESSAGES_KEY] = chat_service.load_conversation(conversation_id)
+    except RuntimeError as exc:
+        st.error(clean_ui_error(exc))
+
+
+def ensure_chat_workspace_conversation(chat_service: ChatService) -> ChatConversation:
+    active_id = st.session_state.get(CHAT_ACTIVE_CONVERSATION_ID_KEY)
+    conversation = chat_service.ensure_active_conversation(str(active_id) if active_id else None)
+    st.session_state[CHAT_ACTIVE_CONVERSATION_ID_KEY] = conversation.id
+    return conversation
+
+
+def render_chat_conversation_controls(chat_service: ChatService, active_conversation: ChatConversation) -> ChatConversation:
+    st.subheader("Conversation History")
+    col1, col2 = st.columns([1, 2])
+    if col1.button("New Conversation", key="chat_workspace_new_conversation_button", disabled=bool(st.session_state[CHAT_IN_PROGRESS_KEY])):
+        conversation = chat_service.create_new_conversation()
+        st.session_state[CHAT_ACTIVE_CONVERSATION_ID_KEY] = conversation.id
+        st.session_state[CHAT_MESSAGES_KEY] = []
+        st.rerun()
+
+    conversations = chat_service.list_conversations()
+    conversation_options = {
+        f"{conversation.title} ({conversation.updated_at[:19]}, {conversation.id[-6:]})": conversation.id
+        for conversation in conversations
+    }
+    labels = list(conversation_options)
+    active_label = next(
+        (label for label, conversation_id in conversation_options.items() if conversation_id == active_conversation.id),
+        labels[0] if labels else "",
+    )
+    selected_label = col2.selectbox(
+        "Select conversation",
+        labels,
+        index=labels.index(active_label) if active_label in labels else 0,
+        key="chat_workspace_conversation_selector",
+    )
+    selected_id = conversation_options.get(selected_label)
+    if selected_id and selected_id != active_conversation.id:
+        active_conversation = chat_service.ensure_active_conversation(selected_id)
+        st.session_state[CHAT_ACTIVE_CONVERSATION_ID_KEY] = active_conversation.id
+        st.session_state[CHAT_MESSAGES_KEY] = chat_service.load_conversation(active_conversation.id)
+
+    rename_col, clear_col = st.columns(2)
+    new_title = rename_col.text_input(
+        "Rename selected conversation",
+        value=active_conversation.title,
+        key=f"chat_workspace_rename_title_{active_conversation.id}",
+    )
+    if rename_col.button("Rename Conversation", key=f"chat_workspace_rename_button_{active_conversation.id}"):
+        try:
+            active_conversation = chat_service.rename_conversation(active_conversation.id, new_title)
+            st.session_state[CHAT_ACTIVE_CONVERSATION_ID_KEY] = active_conversation.id
+            st.rerun()
+        except (ChatValidationError, ChatServiceError, RuntimeError) as exc:
+            st.error(clean_ui_error(exc))
+
+    if clear_col.button(
+        "Clear Messages for Current Conversation",
+        key=f"chat_workspace_clear_messages_button_{active_conversation.id}",
+        disabled=bool(st.session_state[CHAT_IN_PROGRESS_KEY]),
+    ):
+        chat_service.clear_messages(active_conversation.id)
+        st.session_state[CHAT_MESSAGES_KEY] = []
+        st.rerun()
+
+    with st.expander("Delete selected conversation", expanded=False):
+        st.warning(f"Delete conversation: {active_conversation.title}")
+        confirm_delete = st.checkbox(
+            "I understand this deletes only this conversation and its messages.",
+            key=f"chat_workspace_delete_confirm_{active_conversation.id}",
+        )
+        if st.button(
+            "Delete Conversation",
+            key=f"chat_workspace_delete_button_{active_conversation.id}",
+            disabled=not confirm_delete or bool(st.session_state[CHAT_IN_PROGRESS_KEY]),
+        ):
+            try:
+                replacement = chat_service.delete_conversation(active_conversation.id)
+                st.session_state[CHAT_ACTIVE_CONVERSATION_ID_KEY] = replacement.id
+                st.session_state[CHAT_MESSAGES_KEY] = chat_service.load_conversation(replacement.id)
+                st.rerun()
+            except (ChatServiceError, RuntimeError) as exc:
+                st.error(clean_ui_error(exc))
+
+    return active_conversation
+
+
+def safe_vector_count(index_service: IndexService) -> int:
+    try:
+        return index_service.count()
+    except RuntimeError:
+        return 0
+
+
+def render_chat_workspace_message(message: ChatWorkspaceMessage) -> None:
+    with st.chat_message(message.role):
+        if message.role == "user":
+            st.markdown(message.content)
+        elif message.error:
+            st.error(message.error.message)
+        elif message.answer:
+            render_chat_answer(message.answer)
+        else:
+            st.markdown(message.content)
+
+
+def render_chat_answer(answer: ChatAnswerDisplay) -> None:
+    if answer.insufficient_evidence:
+        st.warning("Evidence is insufficient for part or all of this answer.")
+    if answer.unsupported_citation_ids:
+        st.warning(f"Unsupported citation IDs: {', '.join(answer.unsupported_citation_ids)}")
+    st.markdown(answer.answer_text)
+
+    meta1, meta2, meta3 = st.columns(3)
+    meta1.metric("Sources", len(answer.sources))
+    meta2.metric("Retrieved chunks", answer.retrieval_result_count)
+    meta3.metric("Context characters", answer.context_character_count)
+    st.caption(f"Model: {answer.model}; finish reason: {answer.finish_reason or 'N/A'}")
+
+    if not answer.sources:
+        st.info("No cited sources were returned for this answer.")
+        return
+
+    with st.expander("Sources", expanded=True):
+        for source in answer.sources:
+            render_chat_source(source)
+
+
+def render_chat_source(source: ChatSourceSummary) -> None:
+    title = f"[{source.evidence_id}] {source.source_name}"
+    if source.pages:
+        title = f"{title}, pages {source.pages}"
+    st.markdown(f"**{title}**")
+    source_details = (
+        f"Section: {source.section_title or 'N/A'} | "
+        f"Document ID: {source.document_id} | "
+        f"Section ID: {source.section_id} | "
+        f"Chunk: {source.chunk_id}"
+    )
+    if source.final_score is not None:
+        source_details = f"{source_details} | Score: {source.final_score:.4f}"
+    st.caption(source_details)
+    if source.category:
+        st.caption(f"Category: {source.category}")
+    st.markdown(source.excerpt)
+    st.divider()
+
+
 def render_rag_debug(rag_service: RAGService, default_model: str) -> None:
     st.header("RAG Debug")
     st.caption("Runs one grounded RAG request. No chat history, agents, tools, web search, retries, or streaming are used.")
@@ -1777,6 +2039,7 @@ def main() -> None:
         index_service=index_service,
         index_state_service=index_state_service,
     )
+    chat_service = ChatService(ChatRepository(database_path))
     retriever = Retriever(
         database_path=database_path,
         embedding_provider=embedding_service.provider,
@@ -1789,6 +2052,7 @@ def main() -> None:
     structure_service.initialize()
     chunk_service.initialize()
     embedding_service.initialize()
+    chat_service.initialize()
 
     st.title("胶粘剂工程师智能体")
     st.subheader("当前阶段：本地文档管理与 PDF 解析元数据")
@@ -1819,6 +2083,7 @@ def main() -> None:
             "Vector Index",
             "Retrieval Debug",
             "Retrieval Evaluation",
+            "Chat Workspace",
             "RAG Debug",
         ],
         key="app_navigation",
@@ -1842,6 +2107,8 @@ def main() -> None:
         render_retrieval_engine(retriever, document_service, structure_service)
     elif page == "Retrieval Evaluation":
         render_retrieval_evaluation(retriever)
+    elif page == "Chat Workspace":
+        render_chat_workspace(rag_service, chat_service, index_service, index_state_service, settings, settings.openai_generation_model)
     elif page == "RAG Debug":
         render_rag_debug(rag_service, settings.openai_generation_model)
 

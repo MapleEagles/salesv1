@@ -103,10 +103,15 @@ def test_initialize_database_records_migrations_and_is_idempotent(tmp_path: Path
             "SELECT name FROM schema_migrations WHERE name = ?",
             ("0005_create_index_state",),
         ).fetchone()
+        chat_history_migration = connection.execute(
+            "SELECT name FROM schema_migrations WHERE name = ?",
+            ("0006_create_chat_history",),
+        ).fetchone()
 
     assert migration_count == len(MIGRATIONS)
     assert chunk_embedding_migration["name"] == "0004_create_chunk_embeddings"
     assert index_state_migration["name"] == "0005_create_index_state"
+    assert chat_history_migration["name"] == "0006_create_chat_history"
 
 
 def test_initialize_database_repairs_missing_chunk_embeddings_table(tmp_path: Path) -> None:

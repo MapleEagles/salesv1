@@ -105,6 +105,30 @@ CREATE TABLE IF NOT EXISTS index_state (
 )
 """
 
+CHAT_HISTORY_SCHEMA = """
+CREATE TABLE IF NOT EXISTS chat_conversations (
+    id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS chat_messages (
+    id TEXT PRIMARY KEY,
+    conversation_id TEXT NOT NULL,
+    role TEXT NOT NULL,
+    content TEXT NOT NULL,
+    sequence_number INTEGER NOT NULL,
+    metadata_json TEXT,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY(conversation_id) REFERENCES chat_conversations(id) ON DELETE CASCADE,
+    UNIQUE(conversation_id, sequence_number)
+);
+
+CREATE INDEX IF NOT EXISTS idx_chat_messages_conversation_sequence
+ON chat_messages(conversation_id, sequence_number, id);
+"""
+
 
 MIGRATIONS: tuple[tuple[str, str], ...] = (
     ("0001_create_documents", DOCUMENTS_SCHEMA),
@@ -112,6 +136,7 @@ MIGRATIONS: tuple[tuple[str, str], ...] = (
     ("0003_create_knowledge_chunks", KNOWLEDGE_CHUNKS_SCHEMA),
     ("0004_create_chunk_embeddings", CHUNK_EMBEDDINGS_SCHEMA),
     ("0005_create_index_state", INDEX_STATE_SCHEMA),
+    ("0006_create_chat_history", CHAT_HISTORY_SCHEMA),
 )
 
 
@@ -130,7 +155,7 @@ def initialize_database(database_path: Path) -> None:
     with connect_database(database_path) as connection:
         connection.execute(SCHEMA_MIGRATIONS_SCHEMA)
         for migration_name, migration_sql in MIGRATIONS:
-            connection.execute(migration_sql)
+            connection.executescript(migration_sql)
             connection.execute(
                 """
                 INSERT OR IGNORE INTO schema_migrations (name, applied_at)
