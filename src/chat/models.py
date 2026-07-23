@@ -53,6 +53,7 @@ class ChatAnswerDisplay:
     retrieval_result_count: int
     included_evidence_count: int
     context_character_count: int
+    template_metadata: dict[str, object] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)

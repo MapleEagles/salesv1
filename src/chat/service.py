@@ -54,11 +54,22 @@ class ChatService:
         return [message_from_stored(row) for row in self.repository.list_messages(conversation_id)]
 
     def append_user_message(self, conversation_id: str, question: str) -> ChatWorkspaceMessage:
+        return self.append_user_message_with_metadata(conversation_id, question, None)
+
+    def append_user_message_with_metadata(
+        self,
+        conversation_id: str,
+        question: str,
+        template_metadata: dict[str, object] | None,
+    ) -> ChatWorkspaceMessage:
         cleaned = question.strip()
         if not cleaned:
             raise ChatValidationError("Chat message must not be blank.")
         existing_messages = self.repository.list_messages(conversation_id)
-        row = self.repository.add_message(conversation_id, "user", cleaned, {"request": cleaned})
+        metadata: dict[str, object] = {"request": cleaned}
+        if template_metadata:
+            metadata["template"] = template_metadata
+        row = self.repository.add_message(conversation_id, "user", cleaned, metadata)
         conversation = self.repository.get_conversation(conversation_id)
         if conversation and conversation.title == DEFAULT_CONVERSATION_TITLE and not any(message.role == "user" for message in existing_messages):
             self.repository.rename_conversation(conversation_id, conversation_title_from_question(cleaned))
@@ -74,14 +85,24 @@ class ChatService:
             "request": question,
             "answer": answer_to_metadata(answer),
         }
+        if answer.template_metadata:
+            metadata["template"] = answer.template_metadata
         row = self.repository.add_message(conversation_id, "assistant", answer.answer_text, metadata)
         return message_from_stored(row)
 
-    def append_error_message(self, conversation_id: str, question: str, error_message: str) -> ChatWorkspaceMessage:
+    def append_error_message(
+        self,
+        conversation_id: str,
+        question: str,
+        error_message: str,
+        template_metadata: dict[str, object] | None = None,
+    ) -> ChatWorkspaceMessage:
         metadata = {
             "request": question,
             "error": {"message": error_message},
         }
+        if template_metadata:
+            metadata["template"] = template_metadata
         row = self.repository.add_message(conversation_id, "assistant", error_message, metadata)
         return message_from_stored(row)
 
@@ -131,10 +152,11 @@ def answer_to_metadata(answer: ChatAnswerDisplay) -> dict[str, object]:
 
 def message_from_stored(row: StoredChatMessage) -> ChatWorkspaceMessage:
     request = _string_value(row.metadata.get("request"))
+    template_metadata = _dict_value(row.metadata.get("template"))
     answer = None
     error = None
     if row.role == "assistant":
-        answer = answer_from_metadata(row.metadata.get("answer"))
+        answer = answer_from_metadata(row.metadata.get("answer"), template_metadata)
         error = error_from_metadata(row.metadata.get("error"))
         if row.malformed_metadata:
             error = ChatErrorDisplay(message="Stored assistant metadata could not be read safely.")
@@ -145,11 +167,15 @@ def message_from_stored(row: StoredChatMessage) -> ChatWorkspaceMessage:
         request=request,
         answer=answer,
         error=error,
-        metadata={"message_id": row.id, "sequence_number": row.sequence_number},
+        metadata={
+            "message_id": row.id,
+            "sequence_number": row.sequence_number,
+            "template": template_metadata,
+        },
     )
 
 
-def answer_from_metadata(value: object) -> ChatAnswerDisplay | None:
+def answer_from_metadata(value: object, template_metadata: dict[str, object] | None = None) -> ChatAnswerDisplay | None:
     if not isinstance(value, dict):
         return None
     try:
@@ -166,6 +192,7 @@ def answer_from_metadata(value: object) -> ChatAnswerDisplay | None:
             retrieval_result_count=int(value.get("retrieval_result_count") or 0),
             included_evidence_count=int(value.get("included_evidence_count") or 0),
             context_character_count=int(value.get("context_character_count") or 0),
+            template_metadata=template_metadata or _dict_value(value.get("template")),
         )
     except (TypeError, ValueError):
         return None
@@ -209,3 +236,7 @@ def _string_value(value: object) -> str | None:
         return None
     text = str(value)
     return text if text else None
+
+
+def _dict_value(value: object) -> dict[str, object]:
+    return value if isinstance(value, dict) else {}

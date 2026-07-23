@@ -59,6 +59,39 @@ def test_assistant_metadata_survives_round_trip(tmp_path: Path) -> None:
     assert loaded[0].content == answer.answer_text
 
 
+def test_template_metadata_survives_round_trip(tmp_path: Path) -> None:
+    service = make_service(tmp_path)
+    conversation = service.create_new_conversation()
+    metadata = {
+        "template_id": "product_recommendation",
+        "template_name": "Product Recommendation",
+        "template_inputs": {"Substrate/material A": "PET"},
+        "output_sections": ["Recommended Product or Product Family"],
+        "display_mode": "sales_answer_template",
+    }
+    answer = make_answer()
+    answer = ChatAnswerDisplay(
+        answer.answer_text,
+        answer.cited_evidence_ids,
+        answer.unsupported_citation_ids,
+        answer.insufficient_evidence,
+        answer.model,
+        answer.finish_reason,
+        answer.sources,
+        answer.retrieval_result_count,
+        answer.included_evidence_count,
+        answer.context_character_count,
+        metadata,
+    )
+
+    service.append_user_message_with_metadata(conversation.id, "question", metadata)
+    service.append_assistant_message(conversation.id, "question", answer)
+    loaded = service.load_conversation(conversation.id)
+
+    assert loaded[0].metadata["template"]["template_id"] == "product_recommendation"
+    assert loaded[1].answer.template_metadata["template_name"] == "Product Recommendation"
+
+
 def test_messages_survive_service_recreation(tmp_path: Path) -> None:
     database_path = tmp_path / "database" / "test.db"
     service = ChatService(ChatRepository(database_path))

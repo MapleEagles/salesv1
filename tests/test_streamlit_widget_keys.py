@@ -264,15 +264,20 @@ def test_chat_workspace_uses_streamlit_chat_elements() -> None:
 
 def test_chat_workspace_widgets_have_unique_explicit_keys() -> None:
     module = ast.parse(APP_PATH.read_text(encoding="utf-8"))
-    chat_workspace = function_node(module, "render_chat_workspace")
+    chat_functions = [
+        function_node(module, "render_chat_workspace"),
+        function_node(module, "render_chat_conversation_controls"),
+        function_node(module, "render_chat_template_controls"),
+    ]
     keys: list[str] = []
     missing_lines: list[int] = []
-    for call in widget_calls(chat_workspace):
-        key = key_value(call)
-        if key is None:
-            missing_lines.append(call.lineno)
-        elif key != "dynamic":
-            keys.append(key)
+    for chat_function in chat_functions:
+        for call in widget_calls(chat_function):
+            key = key_value(call)
+            if key is None:
+                missing_lines.append(call.lineno)
+            elif key != "dynamic":
+                keys.append(key)
 
     assert missing_lines == []
     assert len(keys) == len(set(keys))
@@ -322,6 +327,31 @@ def test_chat_workspace_has_persistent_conversation_controls() -> None:
     assert "Clear Messages for Current Conversation" in controls_source
 
 
+def test_chat_workspace_has_template_selector_and_stable_template_keys() -> None:
+    source = APP_PATH.read_text(encoding="utf-8")
+    module = ast.parse(source)
+    template_source = ast.get_source_segment(source, function_node(module, "render_chat_template_controls"))
+
+    assert template_source is not None
+    assert "Answer template" in template_source
+    assert "chat_workspace_template_selector" in template_source
+    assert 'key=f"chat_workspace_template_field_{selected_template.id}_{field.id}"' in template_source
+    assert "Template details and optional context" in template_source
+
+
+def test_chat_template_selection_requires_explicit_chat_submit() -> None:
+    source = APP_PATH.read_text(encoding="utf-8")
+    module = ast.parse(source)
+    template_source = ast.get_source_segment(source, function_node(module, "render_chat_template_controls"))
+    chat_source = ast.get_source_segment(source, function_node(module, "render_chat_workspace"))
+
+    assert template_source is not None
+    assert chat_source is not None
+    assert "rag_service.run(" not in template_source
+    assert "submitted_text = st.chat_input(" in chat_source
+    assert "build_template_request_for_submission(selected_template, cleaned_question)" in chat_source
+
+
 def test_chat_workspace_history_selection_does_not_call_rag() -> None:
     source = APP_PATH.read_text(encoding="utf-8")
     module = ast.parse(source)
@@ -358,7 +388,17 @@ def test_chat_workspace_passes_generation_model_to_rag_request() -> None:
     chat_source = ast.get_source_segment(source, function_node(module, "render_chat_workspace"))
 
     assert chat_source is not None
-    assert "RAGRequest(query=cleaned_question, model=default_model)" in chat_source
+    assert "RAGRequest(query=template_request.rag_query, model=default_model)" in chat_source
+
+
+def test_normal_chat_input_remains_available() -> None:
+    source = APP_PATH.read_text(encoding="utf-8")
+    module = ast.parse(source)
+    chat_source = ast.get_source_segment(source, function_node(module, "render_chat_workspace"))
+
+    assert chat_source is not None
+    assert "st.chat_input(" in chat_source
+    assert "Ask a grounded question about your indexed documents" in chat_source
 
 
 def test_rag_debug_widgets_have_unique_explicit_keys() -> None:

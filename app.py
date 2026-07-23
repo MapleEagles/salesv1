@@ -21,6 +21,9 @@ from src.chat.models import ChatAnswerDisplay, ChatConversation, ChatWorkspaceMe
 from src.chat.models import ChatSourceSummary
 from src.chat.repository import ChatRepository
 from src.chat.service import ChatService, ChatServiceError, ChatValidationError
+from src.chat.template_presentation import expected_sections_from_metadata, parse_template_sections
+from src.chat.template_service import TemplateBuildResult, TemplateRequestBuilder, TemplateValidationError
+from src.chat.templates import DEFAULT_TEMPLATE_ID, AnswerTemplate, get_template, template_catalog
 from src.database import get_database_path
 from src.documents.lifecycle_service import DocumentLifecycleResult, DocumentLifecycleService
 from src.documents.upload_service import DocumentUploadService, UploadBatchResult, UploadCandidate
@@ -1411,6 +1414,7 @@ def render_chat_workspace(
     except RuntimeError as exc:
         st.error(clean_ui_error(exc))
         return
+    selected_template = render_chat_template_controls()
 
     messages = st.session_state[CHAT_MESSAGES_KEY]
     if not messages:
@@ -1433,9 +1437,14 @@ def render_chat_workspace(
     except ValueError as exc:
         st.warning(clean_ui_error(exc))
         return
+    try:
+        template_request = build_template_request_for_submission(selected_template, cleaned_question)
+    except TemplateValidationError as exc:
+        st.warning(clean_ui_error(exc))
+        return
 
     try:
-        chat_service.append_user_message(active_conversation.id, cleaned_question)
+        chat_service.append_user_message_with_metadata(active_conversation.id, template_request.original_question, template_request.metadata())
     except RuntimeError as exc:
         st.error(clean_ui_error(exc))
         return
@@ -1446,31 +1455,91 @@ def render_chat_workspace(
     try:
         with st.chat_message("assistant"):
             with st.spinner("Retrieving evidence and generating a grounded answer..."):
-                result = rag_service.run(RAGRequest(query=cleaned_question, model=default_model))
+                result = rag_service.run(RAGRequest(query=template_request.rag_query, model=default_model))
                 display = build_chat_answer_display(result)
+                display = attach_template_metadata(display, template_request.metadata())
             render_chat_answer(display)
-        chat_service.append_assistant_message(active_conversation.id, cleaned_question, display)
+        chat_service.append_assistant_message(active_conversation.id, template_request.original_question, display)
         st.session_state[CHAT_MESSAGES_KEY] = chat_service.load_conversation(active_conversation.id)
     except (RetrievalStageError, PromptBuildStageError, AnswerGenerationStageError) as exc:
         error_message = clean_ui_error(exc.__cause__ or exc)
         with st.chat_message("assistant"):
             st.error(error_message)
-        persist_chat_error_safely(chat_service, active_conversation.id, cleaned_question, error_message)
+        persist_chat_error_safely(chat_service, active_conversation.id, template_request.original_question, error_message, template_request.metadata())
     except (RuntimeError, ValueError) as exc:
         error_message = clean_ui_error(exc)
         with st.chat_message("assistant"):
             st.error(error_message)
-        persist_chat_error_safely(chat_service, active_conversation.id, cleaned_question, error_message)
+        persist_chat_error_safely(chat_service, active_conversation.id, template_request.original_question, error_message, template_request.metadata())
     finally:
         st.session_state[CHAT_IN_PROGRESS_KEY] = False
 
 
-def persist_chat_error_safely(chat_service: ChatService, conversation_id: str, question: str, error_message: str) -> None:
+def persist_chat_error_safely(
+    chat_service: ChatService,
+    conversation_id: str,
+    question: str,
+    error_message: str,
+    template_metadata: dict[str, object] | None = None,
+) -> None:
     try:
-        chat_service.append_error_message(conversation_id, question, error_message)
+        chat_service.append_error_message(conversation_id, question, error_message, template_metadata)
         st.session_state[CHAT_MESSAGES_KEY] = chat_service.load_conversation(conversation_id)
     except RuntimeError as exc:
         st.error(clean_ui_error(exc))
+
+
+def render_chat_template_controls() -> AnswerTemplate:
+    catalog = template_catalog()
+    labels = {template.display_name: template.id for template in catalog}
+    selected_label = st.selectbox(
+        "Answer template",
+        list(labels),
+        index=0,
+        key="chat_workspace_template_selector",
+    )
+    selected_template = get_template(labels[selected_label])
+    st.caption(selected_template.description)
+    with st.expander("Template details and optional context", expanded=selected_template.id != DEFAULT_TEMPLATE_ID):
+        st.markdown("**Expected output sections**")
+        st.markdown("\n".join(f"- {section}" for section in selected_template.output_sections))
+        if selected_template.fields:
+            st.markdown("**Template context**")
+            for field in selected_template.fields:
+                label = f"{field.label}{' *' if field.required else ''}"
+                st.text_area(
+                    label,
+                    placeholder=field.placeholder,
+                    height=80,
+                    key=f"chat_workspace_template_field_{selected_template.id}_{field.id}",
+                )
+        else:
+            st.info("This template uses only the chat question.")
+    return selected_template
+
+
+def build_template_request_for_submission(template: AnswerTemplate, question: str) -> TemplateBuildResult:
+    values = {
+        field.id: str(st.session_state.get(f"chat_workspace_template_field_{template.id}_{field.id}", ""))
+        for field in template.fields
+    }
+    return TemplateRequestBuilder().build(template_id=template.id, question=question, field_values=values)
+
+
+def attach_template_metadata(answer: ChatAnswerDisplay, template_metadata: dict[str, object]) -> ChatAnswerDisplay:
+    return ChatAnswerDisplay(
+        answer_text=answer.answer_text,
+        cited_evidence_ids=answer.cited_evidence_ids,
+        unsupported_citation_ids=answer.unsupported_citation_ids,
+        insufficient_evidence=answer.insufficient_evidence,
+        model=answer.model,
+        finish_reason=answer.finish_reason,
+        sources=answer.sources,
+        retrieval_result_count=answer.retrieval_result_count,
+        included_evidence_count=answer.included_evidence_count,
+        context_character_count=answer.context_character_count,
+        template_metadata=template_metadata,
+    )
 
 
 def ensure_chat_workspace_conversation(chat_service: ChatService) -> ChatConversation:
@@ -1580,7 +1649,19 @@ def render_chat_answer(answer: ChatAnswerDisplay) -> None:
         st.warning("Evidence is insufficient for part or all of this answer.")
     if answer.unsupported_citation_ids:
         st.warning(f"Unsupported citation IDs: {', '.join(answer.unsupported_citation_ids)}")
-    st.markdown(answer.answer_text)
+    if answer.template_metadata:
+        st.caption(f"Template: {answer.template_metadata.get('template_name', 'Unknown template')}")
+    rendered_sections = parse_template_sections(answer.answer_text, expected_sections_from_metadata(answer.template_metadata))
+    found_sections = [section for section in rendered_sections if section.found]
+    if found_sections:
+        for section in found_sections:
+            st.markdown(f"**{section.title}**")
+            st.markdown(section.content)
+        missing = [section.title for section in rendered_sections if not section.found]
+        if missing:
+            st.caption(f"Template sections not found in model output: {', '.join(missing)}")
+    else:
+        st.markdown(answer.answer_text)
 
     meta1, meta2, meta3 = st.columns(3)
     meta1.metric("Sources", len(answer.sources))
