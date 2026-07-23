@@ -9,3 +9,5 @@ pydantic-settings==2.14.2
 tiktoken==0.13.0
 pandas==3.0.5
 numpy==2.5.1
+python-docx==1.2.0
+reportlab==4.4.5

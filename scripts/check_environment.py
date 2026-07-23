@@ -18,6 +18,8 @@ CRITICAL_MODULES = (
     ("numpy", "numpy"),
     ("pandas", "pandas"),
     ("fitz", "pymupdf"),
+    ("docx", "python-docx"),
+    ("reportlab", "reportlab"),
 )
 
 

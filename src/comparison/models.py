@@ -80,11 +80,31 @@ class ComparisonResult:
             "selected_criteria": list(self.request.selected_criteria),
             "context": self.request.context.__dict__,
             "structured": self.structured,
+            "parse_message": self.parse_message,
+            "raw_answer": self.raw_answer,
+            "criteria_results": [
+                {
+                    "criterion_id": criterion.criterion_id,
+                    "criterion_name": criterion.criterion_name,
+                    "product_values": [
+                        {
+                            "product_name": value.product_name,
+                            "value": value.value,
+                            "evidence_status": value.evidence_status.value,
+                            "citation_references": list(value.citation_references),
+                            "evidence_excerpt": value.evidence_excerpt,
+                            "notes": value.notes,
+                        }
+                        for value in criterion.product_values
+                    ],
+                }
+                for criterion in self.criteria_results
+            ],
             "recommendation": {
-                "summary": self.recommendation.summary,
-                "best_fit_product": self.recommendation.best_fit_product,
-                "evidence_status": self.recommendation.evidence_status.value,
-                "limitations": self.recommendation.limitations,
-                "missing_information": self.recommendation.missing_information,
+                "summary": self.recommendation.summary if self.recommendation else "",
+                "best_fit_product": self.recommendation.best_fit_product if self.recommendation else None,
+                "evidence_status": self.recommendation.evidence_status.value if self.recommendation else "not_found",
+                "limitations": self.recommendation.limitations if self.recommendation else "",
+                "missing_information": self.recommendation.missing_information if self.recommendation else "",
             },
         }

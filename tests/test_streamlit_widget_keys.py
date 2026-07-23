@@ -8,6 +8,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 APP_PATH = PROJECT_ROOT / "app.py"
 KEYED_WIDGETS = {
     "button",
+    "download_button",
     "form_submit_button",
     "number_input",
     "text_input",
@@ -435,6 +436,8 @@ def test_product_comparison_widgets_have_explicit_keys() -> None:
         function_node(module, "render_product_comparison_workspace"),
         function_node(module, "render_product_comparison_form"),
         function_node(module, "render_save_comparison_to_chat"),
+        function_node(module, "render_comparison_export_controls"),
+        function_node(module, "render_saved_comparison_exports"),
     ]
     keys: list[str] = []
     missing_lines: list[int] = []
@@ -464,6 +467,31 @@ def test_product_comparison_no_automatic_execution_and_rag_authoritative() -> No
     assert "rag_service.run(" not in page_source
     assert ".retrieve(" not in page_source
     assert "OpenAI(" not in page_source
+
+
+def test_product_comparison_export_controls_exist_and_are_local_only() -> None:
+    source = APP_PATH.read_text(encoding="utf-8")
+    module = ast.parse(source)
+    result_source = ast.get_source_segment(source, function_node(module, "render_product_comparison_result"))
+    export_source = ast.get_source_segment(source, function_node(module, "render_comparison_export_controls"))
+    saved_source = ast.get_source_segment(source, function_node(module, "render_saved_comparison_exports"))
+
+    assert result_source is not None
+    assert export_source is not None
+    assert saved_source is not None
+    assert "Export Comparison" in export_source
+    assert "Download DOCX" in export_source
+    assert "Download PDF" in export_source
+    assert "Download CSV" in export_source
+    assert "_download_docx" in export_source
+    assert "_download_pdf" in export_source
+    assert "_download_csv" in export_source
+    assert "from_result(result)" in result_source
+    assert "from_chat_message(selected_message)" in saved_source
+    assert "comparison_service.run(" not in export_source
+    assert "rag_service.run(" not in export_source
+    assert ".retrieve(" not in export_source
+    assert "OpenAI(" not in export_source
 
 
 def test_rag_debug_widgets_have_unique_explicit_keys() -> None:

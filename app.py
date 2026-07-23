@@ -4,6 +4,7 @@ import html
 import re
 import sqlite3
 import time
+from dataclasses import replace
 
 import streamlit as st
 
@@ -26,6 +27,7 @@ from src.chat.template_service import TemplateBuildResult, TemplateRequestBuilde
 from src.chat.templates import DEFAULT_TEMPLATE_ID, AnswerTemplate, get_template, template_catalog
 from src.database import get_database_path
 from src.comparison.criteria import DEFAULT_CRITERIA_IDS, criteria_catalog
+from src.comparison.export import ComparisonExportService, ExportFormat, ExportValidationError, ExportableComparison
 from src.comparison.models import ComparisonContext, ComparisonRequest, ComparisonResult
 from src.comparison.presentation import STATUS_LABELS, comparison_table_rows, truncate_excerpt
 from src.comparison.service import ComparisonService, ComparisonValidationError
@@ -1539,6 +1541,7 @@ def render_product_comparison_workspace(
     result = st.session_state.get("product_comparison_last_result")
     if isinstance(result, ComparisonResult):
         render_product_comparison_result(result, chat_service)
+    render_saved_comparison_exports(chat_service)
 
 
 def render_product_comparison_form() -> ComparisonRequest:
@@ -1598,6 +1601,10 @@ def render_product_comparison_result(result: ComparisonResult, chat_service: Cha
     with st.expander("Raw grounded answer", expanded=not result.structured):
         st.markdown(result.raw_answer)
     render_chat_answer(result.answer_display)
+    render_comparison_export_controls(
+        ComparisonExportService().from_result(result),
+        key_prefix="product_comparison_current",
+    )
     render_save_comparison_to_chat(result, chat_service)
 
 
@@ -1646,11 +1653,104 @@ def render_save_comparison_to_chat(result: ComparisonResult, chat_service: ChatS
             chat_service.rename_conversation(conversation.id, title)
             summary = comparison_request_summary(result.request)
             metadata = result.answer_display.template_metadata | {"comparison": result.metadata()}
+            answer_display = replace(result.answer_display, template_metadata=metadata)
             chat_service.append_user_message_with_metadata(conversation.id, summary, metadata)
-            chat_service.append_assistant_message(conversation.id, summary, result.answer_display)
+            chat_service.append_assistant_message(conversation.id, summary, answer_display)
             st.success("Comparison saved to conversation.")
         except (ChatValidationError, ChatServiceError, RuntimeError) as exc:
             st.error(clean_ui_error(exc))
+
+
+def render_comparison_export_controls(comparison: ExportableComparison, key_prefix: str) -> None:
+    st.subheader("Export Comparison")
+    export_service = ComparisonExportService()
+    try:
+        files = {
+            ExportFormat.DOCX: export_service.export(comparison, ExportFormat.DOCX),
+            ExportFormat.PDF: export_service.export(comparison, ExportFormat.PDF),
+            ExportFormat.CSV: export_service.export(comparison, ExportFormat.CSV),
+        }
+    except ExportValidationError as exc:
+        st.warning(clean_ui_error(exc))
+        return
+    col1, col2, col3 = st.columns(3)
+    col1.download_button(
+        "Download DOCX",
+        data=files[ExportFormat.DOCX].content,
+        file_name=files[ExportFormat.DOCX].filename,
+        mime=files[ExportFormat.DOCX].mime_type,
+        key=f"{key_prefix}_download_docx",
+        width="stretch",
+    )
+    col2.download_button(
+        "Download PDF",
+        data=files[ExportFormat.PDF].content,
+        file_name=files[ExportFormat.PDF].filename,
+        mime=files[ExportFormat.PDF].mime_type,
+        key=f"{key_prefix}_download_pdf",
+        width="stretch",
+    )
+    col3.download_button(
+        "Download CSV",
+        data=files[ExportFormat.CSV].content,
+        file_name=files[ExportFormat.CSV].filename,
+        mime=files[ExportFormat.CSV].mime_type,
+        key=f"{key_prefix}_download_csv",
+        width="stretch",
+    )
+
+
+def render_saved_comparison_exports(chat_service: ChatService) -> None:
+    st.subheader("Export saved comparison")
+    try:
+        saved = list_saved_comparison_messages(chat_service)
+    except (ChatServiceError, RuntimeError) as exc:
+        st.warning(clean_ui_error(exc))
+        return
+    if not saved:
+        st.caption("No saved product comparisons were found in chat history.")
+        return
+    options = {
+        f"{conversation.title} - {message.timestamp[:19]} ({message.metadata.get('message_id', '')[-6:]})": message
+        for conversation, message in saved
+    }
+    selected_label = st.selectbox(
+        "Saved comparison",
+        list(options),
+        key="product_comparison_saved_export_selector",
+    )
+    selected_message = options[selected_label]
+    try:
+        comparison = ComparisonExportService().from_chat_message(selected_message)
+    except ExportValidationError as exc:
+        st.warning(clean_ui_error(exc))
+        return
+    render_comparison_export_controls(
+        comparison,
+        key_prefix=f"product_comparison_saved_{selected_message.metadata.get('message_id', 'unknown')}",
+    )
+
+
+def list_saved_comparison_messages(chat_service: ChatService) -> list[tuple[ChatConversation, ChatWorkspaceMessage]]:
+    saved: list[tuple[ChatConversation, ChatWorkspaceMessage]] = []
+    for conversation in chat_service.list_conversations():
+        pending_comparison_metadata: dict[str, object] | None = None
+        for message in chat_service.load_conversation(conversation.id):
+            template_metadata = message.metadata.get("template")
+            if isinstance(template_metadata, dict) and isinstance(template_metadata.get("comparison"), dict):
+                pending_comparison_metadata = template_metadata["comparison"]
+            if not message.answer:
+                continue
+            metadata = message.answer.template_metadata
+            comparison_metadata = metadata.get("comparison") if isinstance(metadata, dict) else None
+            if not isinstance(comparison_metadata, dict) and pending_comparison_metadata and metadata.get("display_mode") == "product_comparison_workspace":
+                answer = replace(message.answer, template_metadata=metadata | {"comparison": pending_comparison_metadata})
+                message = replace(message, answer=answer)
+                comparison_metadata = pending_comparison_metadata
+            if isinstance(comparison_metadata, dict):
+                saved.append((conversation, message))
+                pending_comparison_metadata = None
+    return saved
 
 
 def comparison_request_summary(request: ComparisonRequest) -> str:
