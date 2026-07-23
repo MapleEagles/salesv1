@@ -25,6 +25,10 @@ from src.chat.template_presentation import expected_sections_from_metadata, pars
 from src.chat.template_service import TemplateBuildResult, TemplateRequestBuilder, TemplateValidationError
 from src.chat.templates import DEFAULT_TEMPLATE_ID, AnswerTemplate, get_template, template_catalog
 from src.database import get_database_path
+from src.comparison.criteria import DEFAULT_CRITERIA_IDS, criteria_catalog
+from src.comparison.models import ComparisonContext, ComparisonRequest, ComparisonResult
+from src.comparison.presentation import STATUS_LABELS, comparison_table_rows, truncate_excerpt
+from src.comparison.service import ComparisonService, ComparisonValidationError
 from src.documents.lifecycle_service import DocumentLifecycleResult, DocumentLifecycleService
 from src.documents.upload_service import DocumentUploadService, UploadBatchResult, UploadCandidate
 from src.embedding.embedding_service import EmbeddingService
@@ -1475,6 +1479,188 @@ def render_chat_workspace(
         st.session_state[CHAT_IN_PROGRESS_KEY] = False
 
 
+def render_product_comparison_workspace(
+    comparison_service: ComparisonService,
+    chat_service: ChatService,
+    index_service: IndexService,
+    index_state_service: IndexStateService,
+    settings: Settings,
+    default_model: str,
+) -> None:
+    st.header("Product Comparison")
+    st.caption("Compare two to four adhesive products using only grounded knowledge-base evidence.")
+    st.session_state.setdefault("product_comparison_in_progress", False)
+    st.session_state.setdefault("product_comparison_last_result", None)
+    st.session_state.setdefault("product_comparison_last_error", None)
+
+    index_status = index_state_service.get_index_status()
+    render_index_status_indicator(index_status)
+    vector_count = safe_vector_count(index_service)
+    readiness = evaluate_chat_workspace_readiness(
+        vector_count=vector_count,
+        api_configured=settings.openai_api_configured,
+        generation_model=default_model,
+        embedding_model=settings.openai_embedding_model,
+    )
+    col1, col2, col3 = st.columns(3)
+    col1.metric("Indexed vectors", vector_count)
+    col2.metric("Index state", "Stale" if index_status.stale else "Fresh")
+    col3.metric("Generation model", default_model or "Not configured")
+    if index_status.stale:
+        st.warning("The vector index is marked stale. Comparison is allowed, but sources may not reflect the latest document changes.")
+    for message in readiness.messages:
+        st.error(message)
+
+    request = render_product_comparison_form()
+    in_progress = bool(st.session_state["product_comparison_in_progress"])
+    if st.button(
+        "Compare Products",
+        type="primary",
+        width="stretch",
+        key="product_comparison_compare_button",
+        disabled=in_progress or not readiness.can_submit,
+    ):
+        st.session_state["product_comparison_in_progress"] = True
+        st.session_state["product_comparison_last_error"] = None
+        try:
+            with st.spinner("Running grounded product comparison..."):
+                result = comparison_service.run(request, model=default_model)
+            st.session_state["product_comparison_last_result"] = result
+        except (ComparisonValidationError, RetrievalStageError, PromptBuildStageError, AnswerGenerationStageError, RuntimeError, ValueError) as exc:
+            st.session_state["product_comparison_last_result"] = None
+            st.session_state["product_comparison_last_error"] = clean_ui_error(exc.__cause__ or exc)
+        finally:
+            st.session_state["product_comparison_in_progress"] = False
+
+    error_message = st.session_state.get("product_comparison_last_error")
+    if error_message:
+        st.error(error_message)
+
+    result = st.session_state.get("product_comparison_last_result")
+    if isinstance(result, ComparisonResult):
+        render_product_comparison_result(result, chat_service)
+
+
+def render_product_comparison_form() -> ComparisonRequest:
+    st.subheader("Comparison inputs")
+    product_columns = st.columns(2)
+    product_values = (
+        product_columns[0].text_input("Product 1", key="product_comparison_product_1"),
+        product_columns[1].text_input("Product 2", key="product_comparison_product_2"),
+        product_columns[0].text_input("Product 3", key="product_comparison_product_3"),
+        product_columns[1].text_input("Product 4", key="product_comparison_product_4"),
+    )
+    criteria = criteria_catalog()
+    criteria_labels = {criterion.display_name: criterion.id for criterion in criteria}
+    default_labels = [criterion.display_name for criterion in criteria if criterion.id in DEFAULT_CRITERIA_IDS]
+    selected_labels = st.multiselect(
+        "Comparison criteria",
+        list(criteria_labels),
+        default=default_labels,
+        key="product_comparison_selected_criteria",
+    )
+    with st.expander("Application context and constraints", expanded=True):
+        context = ComparisonContext(
+            application_context=st.text_area("Application context", height=80, key="product_comparison_application_context"),
+            substrates_materials=st.text_area("Substrates/materials", height=80, key="product_comparison_substrates_materials"),
+            service_temperature=st.text_input("Service temperature", key="product_comparison_service_temperature"),
+            cure_constraints=st.text_area("Cure constraints", height=80, key="product_comparison_cure_constraints"),
+            process_constraints=st.text_area("Process constraints", height=80, key="product_comparison_process_constraints"),
+            environmental_exposure=st.text_area("Environmental exposure", height=80, key="product_comparison_environmental_exposure"),
+            customer_priorities=st.text_area("Customer priorities", height=80, key="product_comparison_customer_priorities"),
+            additional_notes=st.text_area("Additional notes", height=80, key="product_comparison_additional_notes"),
+        )
+    return ComparisonRequest(
+        products=tuple(product_values),
+        selected_criteria=tuple(criteria_labels[label] for label in selected_labels),
+        context=context,
+    )
+
+
+def render_product_comparison_result(result: ComparisonResult, chat_service: ChatService) -> None:
+    st.subheader("Comparison table")
+    if result.parse_message:
+        st.info(result.parse_message)
+    st.dataframe(comparison_table_rows(result), width="stretch", hide_index=True)
+
+    st.subheader("Recommendation")
+    status_label = STATUS_LABELS[result.recommendation.evidence_status]
+    st.markdown(f"**Evidence status:** {status_label}")
+    if result.recommendation.best_fit_product:
+        st.markdown(f"**Best-fit product:** {result.recommendation.best_fit_product}")
+    st.markdown(result.recommendation.summary)
+    if result.recommendation.limitations:
+        st.markdown(f"**Limitations:** {result.recommendation.limitations}")
+    if result.recommendation.missing_information:
+        st.markdown(f"**Missing information:** {result.recommendation.missing_information}")
+
+    render_product_comparison_details(result)
+    with st.expander("Raw grounded answer", expanded=not result.structured):
+        st.markdown(result.raw_answer)
+    render_chat_answer(result.answer_display)
+    render_save_comparison_to_chat(result, chat_service)
+
+
+def render_product_comparison_details(result: ComparisonResult) -> None:
+    st.subheader("Criterion evidence details")
+    for criterion in result.criteria_results:
+        with st.expander(criterion.criterion_name, expanded=False):
+            for value in criterion.product_values:
+                st.markdown(f"**{value.product_name}**")
+                st.markdown(f"Value: {value.display_value}")
+                st.markdown(f"Evidence status: {STATUS_LABELS[value.evidence_status]}")
+                if value.citation_references:
+                    st.markdown(f"Citations: {', '.join(value.citation_references)}")
+                if value.evidence_excerpt:
+                    st.markdown(truncate_excerpt(value.evidence_excerpt, 300))
+                if value.notes:
+                    st.caption(value.notes)
+                st.divider()
+
+
+def render_save_comparison_to_chat(result: ComparisonResult, chat_service: ChatService) -> None:
+    st.subheader("Save to conversation")
+    conversations = chat_service.list_conversations()
+    conversation_options = {f"{conversation.title} ({conversation.updated_at[:19]}, {conversation.id[-6:]})": conversation.id for conversation in conversations}
+    save_mode = st.selectbox(
+        "Save target",
+        ["New conversation", "Existing conversation"],
+        key="product_comparison_save_mode",
+    )
+    selected_conversation_id = None
+    if save_mode == "Existing conversation" and conversation_options:
+        selected_label = st.selectbox(
+            "Conversation",
+            list(conversation_options),
+            key="product_comparison_save_conversation_selector",
+        )
+        selected_conversation_id = conversation_options[selected_label]
+    if st.button("Save Comparison to Conversation", key="product_comparison_save_button"):
+        try:
+            conversation = (
+                chat_service.ensure_active_conversation(selected_conversation_id)
+                if selected_conversation_id
+                else chat_service.create_new_conversation()
+            )
+            title = f"Product comparison: {', '.join(result.request.products)}"
+            chat_service.rename_conversation(conversation.id, title)
+            summary = comparison_request_summary(result.request)
+            metadata = result.answer_display.template_metadata | {"comparison": result.metadata()}
+            chat_service.append_user_message_with_metadata(conversation.id, summary, metadata)
+            chat_service.append_assistant_message(conversation.id, summary, result.answer_display)
+            st.success("Comparison saved to conversation.")
+        except (ChatValidationError, ChatServiceError, RuntimeError) as exc:
+            st.error(clean_ui_error(exc))
+
+
+def comparison_request_summary(request: ComparisonRequest) -> str:
+    return (
+        f"Product comparison request\n"
+        f"Products: {', '.join(request.products)}\n"
+        f"Criteria: {', '.join(request.selected_criteria)}"
+    )
+
+
 def persist_chat_error_safely(
     chat_service: ChatService,
     conversation_id: str,
@@ -2129,6 +2315,7 @@ def main() -> None:
         config=vector_index_config,
     )
     rag_service = RAGService(retriever=retriever)
+    comparison_service = ComparisonService(rag_service)
     document_service.initialize()
     structure_service.initialize()
     chunk_service.initialize()
@@ -2165,6 +2352,7 @@ def main() -> None:
             "Retrieval Debug",
             "Retrieval Evaluation",
             "Chat Workspace",
+            "Product Comparison",
             "RAG Debug",
         ],
         key="app_navigation",
@@ -2190,6 +2378,8 @@ def main() -> None:
         render_retrieval_evaluation(retriever)
     elif page == "Chat Workspace":
         render_chat_workspace(rag_service, chat_service, index_service, index_state_service, settings, settings.openai_generation_model)
+    elif page == "Product Comparison":
+        render_product_comparison_workspace(comparison_service, chat_service, index_service, index_state_service, settings, settings.openai_generation_model)
     elif page == "RAG Debug":
         render_rag_debug(rag_service, settings.openai_generation_model)
 

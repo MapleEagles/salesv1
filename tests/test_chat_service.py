@@ -92,6 +92,38 @@ def test_template_metadata_survives_round_trip(tmp_path: Path) -> None:
     assert loaded[1].answer.template_metadata["template_name"] == "Product Recommendation"
 
 
+def test_comparison_metadata_survives_chat_round_trip(tmp_path: Path) -> None:
+    service = make_service(tmp_path)
+    conversation = service.create_new_conversation()
+    metadata = {
+        "display_mode": "product_comparison_workspace",
+        "products": ["A", "B"],
+        "selected_criteria": ["viscosity"],
+        "structured": True,
+    }
+    answer = make_answer()
+    answer = ChatAnswerDisplay(
+        answer.answer_text,
+        answer.cited_evidence_ids,
+        answer.unsupported_citation_ids,
+        answer.insufficient_evidence,
+        answer.model,
+        answer.finish_reason,
+        answer.sources,
+        answer.retrieval_result_count,
+        answer.included_evidence_count,
+        answer.context_character_count,
+        metadata,
+    )
+
+    service.append_user_message_with_metadata(conversation.id, "Compare A and B", metadata)
+    service.append_assistant_message(conversation.id, "Compare A and B", answer)
+    loaded = service.load_conversation(conversation.id)
+
+    assert loaded[0].metadata["template"]["display_mode"] == "product_comparison_workspace"
+    assert loaded[1].answer.template_metadata["products"] == ["A", "B"]
+
+
 def test_messages_survive_service_recreation(tmp_path: Path) -> None:
     database_path = tmp_path / "database" / "test.db"
     service = ChatService(ChatRepository(database_path))

@@ -401,6 +401,71 @@ def test_normal_chat_input_remains_available() -> None:
     assert "Ask a grounded question about your indexed documents" in chat_source
 
 
+def test_product_comparison_navigation_option_exists() -> None:
+    module = ast.parse(APP_PATH.read_text(encoding="utf-8"))
+    main_node = function_node(module, "main")
+
+    assert any(isinstance(child, ast.Constant) and child.value == "Product Comparison" for child in ast.walk(main_node))
+
+
+def test_product_comparison_widgets_and_session_keys_exist() -> None:
+    source = APP_PATH.read_text(encoding="utf-8")
+    module = ast.parse(source)
+    page_source = ast.get_source_segment(source, function_node(module, "render_product_comparison_workspace"))
+    form_source = ast.get_source_segment(source, function_node(module, "render_product_comparison_form"))
+    save_source = ast.get_source_segment(source, function_node(module, "render_save_comparison_to_chat"))
+
+    assert page_source is not None
+    assert form_source is not None
+    assert save_source is not None
+    assert "product_comparison_in_progress" in page_source
+    assert "product_comparison_last_result" in page_source
+    assert "product_comparison_last_error" in page_source
+    assert "Compare Products" in page_source
+    assert "product_comparison_compare_button" in page_source
+    assert all(f"Product {index}" in form_source for index in range(1, 5))
+    assert "Comparison criteria" in form_source
+    assert "product_comparison_selected_criteria" in form_source
+    assert "Save Comparison to Conversation" in save_source
+
+
+def test_product_comparison_widgets_have_explicit_keys() -> None:
+    module = ast.parse(APP_PATH.read_text(encoding="utf-8"))
+    functions = [
+        function_node(module, "render_product_comparison_workspace"),
+        function_node(module, "render_product_comparison_form"),
+        function_node(module, "render_save_comparison_to_chat"),
+    ]
+    keys: list[str] = []
+    missing_lines: list[int] = []
+    for function in functions:
+        for call in widget_calls(function):
+            key = key_value(call)
+            if key is None:
+                missing_lines.append(call.lineno)
+            elif key != "dynamic":
+                keys.append(key)
+
+    assert missing_lines == []
+    assert len(keys) == len(set(keys))
+    assert all(key.startswith("product_comparison_") for key in keys)
+
+
+def test_product_comparison_no_automatic_execution_and_rag_authoritative() -> None:
+    source = APP_PATH.read_text(encoding="utf-8")
+    module = ast.parse(source)
+    page_source = ast.get_source_segment(source, function_node(module, "render_product_comparison_workspace"))
+    form_source = ast.get_source_segment(source, function_node(module, "render_product_comparison_form"))
+
+    assert page_source is not None
+    assert form_source is not None
+    assert "comparison_service.run(request, model=default_model)" in page_source
+    assert "comparison_service.run(" not in form_source
+    assert "rag_service.run(" not in page_source
+    assert ".retrieve(" not in page_source
+    assert "OpenAI(" not in page_source
+
+
 def test_rag_debug_widgets_have_unique_explicit_keys() -> None:
     module = ast.parse(APP_PATH.read_text(encoding="utf-8"))
     rag_debug = function_node(module, "render_rag_debug")
