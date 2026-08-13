@@ -8,6 +8,8 @@ __pycache__/
 .streamlit/
 build/
 dist/
+release/
+logs/
 *.egg-info/
 data/documents/*
 data/chroma/*

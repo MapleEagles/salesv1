@@ -6,8 +6,10 @@ import pytest
 
 from src.database import connect_database, initialize_database
 from src.ingestion.pdf_parser import PDFDocumentSummary, PDFPage, PDFParseStatus, ParsedPDFDocument, PageExtractionStatus
+from src.services.document_service import DocumentCategory, DocumentRecord
 from src.services.chunk_service import ChunkService
 from src.services.structure_service import StructureService
+from src.structure.models import SectionSourceType
 
 
 def page(document_id: str, text: str, number: int) -> PDFPage:
@@ -25,6 +27,44 @@ def make_services(tmp_path: Path) -> tuple[StructureService, ChunkService]:
     database_path = tmp_path / "database" / "test.db"
     initialize_database(database_path)
     return StructureService(database_path), ChunkService(database_path)
+
+
+def make_document(document_id: str) -> DocumentRecord:
+    now = "2026-01-01T00:00:00+00:00"
+    return DocumentRecord(
+        id=document_id,
+        file_name=f"{document_id}.pdf",
+        relative_path=f"{document_id}.pdf",
+        category=DocumentCategory.TECHNICAL,
+        file_size_bytes=1,
+        modified_at=now,
+        file_hash=f"hash-{document_id}",
+        page_count=None,
+        total_character_count=None,
+        parse_status="UNPARSED",
+        discovered_at=now,
+        last_seen_at=now,
+        last_parsed_at=None,
+        is_enabled=True,
+        notes=None,
+        created_at=now,
+        updated_at=now,
+    )
+
+
+def text_pages_with_total_characters(document_id: str, total_characters: int, page_count: int) -> tuple[PDFPage, ...]:
+    base = "local adhesive engineer parsed text without headings. "
+    text = (base * ((total_characters // len(base)) + 1))[:total_characters]
+    base_length = total_characters // page_count
+    remainder = total_characters % page_count
+    pages: list[PDFPage] = []
+    offset = 0
+    for index in range(1, page_count + 1):
+        length = base_length + (1 if index <= remainder else 0)
+        page_text = text[offset : offset + length]
+        pages.append(page(document_id, page_text, index))
+        offset += length
+    return tuple(pages)
 
 
 def test_knowledge_chunks_table_initialization(tmp_path: Path) -> None:
@@ -64,6 +104,24 @@ def test_build_chunks_persists_for_document(tmp_path: Path) -> None:
     assert result.total_chunks == 1
     assert len(stored) == 1
     assert stored[0].document_id == "doc"
+
+
+def test_unstructured_ten_page_pdf_with_4427_characters_produces_chunks(tmp_path: Path) -> None:
+    structure_service, chunk_service = make_services(tmp_path)
+    parsed_document = parsed("doc", text_pages_with_total_characters("doc", 4427, 10))
+    structure = structure_service.detect_structure(make_document("doc"), parsed_document)
+
+    result = chunk_service.build_chunks_for_document(parsed_document)
+    stored = chunk_service.list_chunks("doc")
+    sections = structure_service.list_sections("doc")
+
+    assert parsed_document.summary.total_characters == 4427
+    assert structure.status.value == "SUCCESS"
+    assert len(sections) == 1
+    assert sections[0].source_type == SectionSourceType.INFERRED
+    assert result.total_chunks > 0
+    assert len(stored) == result.total_chunks
+    assert sum(chunk.character_count for chunk in stored) > 0
 
 
 def test_transactional_replacement_replaces_automatic_chunks(tmp_path: Path) -> None:

@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import logging
 import sqlite3
 from dataclasses import replace
 from pathlib import Path
 
 from src.database import connect_database, initialize_database
 from src.embedding.config import MISSING_OPENAI_API_KEY_MESSAGE, resolve_openai_api_key
+from src.embedding.dimensions import latest_embedding_dimension
 from src.embedding.embedding_provider import EmbeddingProvider
 from src.retrieval.filters import deduplicate_chunks, deduplicate_sections, passes_filters
 from src.retrieval.models import (
@@ -20,6 +22,8 @@ from src.retrieval.title_scoring import title_similarity
 from src.vector_index.config import VectorIndexConfig
 from src.vector_index.models import EmbeddingProfile, VectorIndexNotReadyError, VectorSearchResult
 from src.vector_index.vector_store import VectorStore
+
+logger = logging.getLogger(__name__)
 
 
 class Retriever:
@@ -48,30 +52,104 @@ class Retriever:
             return self._empty_result(query, RetrievalStatus.CONFIGURATION_ERROR, "title_weight must be between 0.00 and 0.30.")
         if not self.vector_store.collection_exists():
             return self._empty_result(query, RetrievalStatus.NOT_READY, "Active vector collection has not been built yet. Build or migrate the index first.")
-        profile_error = self._profile_error()
+        collection_name = self._active_collection_name()
+        collection_stored_dimension = self._active_collection_stored_dimension(collection_name)
+        collection_count = self._collection_count()
+        provider_dimension_before_embed = self._provider_dimension()
+        profile_error = self._pre_embedding_profile_error()
         if profile_error:
-            return self._empty_result(query, RetrievalStatus.CONFIGURATION_ERROR, profile_error)
+            return self._empty_result(
+                query,
+                RetrievalStatus.CONFIGURATION_ERROR,
+                profile_error,
+                active_collection_name=collection_name,
+                provider_dimension_before_embed=provider_dimension_before_embed,
+                active_collection_stored_dimension=collection_stored_dimension,
+                chroma_collection_count=collection_count,
+            )
         if self.embedding_provider.provider_name() == "openai" and not resolve_openai_api_key().configured:
-            return self._empty_result(query, RetrievalStatus.CONFIGURATION_ERROR, MISSING_OPENAI_API_KEY_MESSAGE)
+            return self._empty_result(
+                query,
+                RetrievalStatus.CONFIGURATION_ERROR,
+                MISSING_OPENAI_API_KEY_MESSAGE,
+                active_collection_name=collection_name,
+                provider_dimension_before_embed=provider_dimension_before_embed,
+                active_collection_stored_dimension=collection_stored_dimension,
+                chroma_collection_count=collection_count,
+            )
 
         try:
             query_embedding = self.embedding_provider.embed(cleaned_query)
         except RuntimeError as exc:
-            return self._empty_result(query, RetrievalStatus.EMBEDDING_ERROR, _sanitized_error(exc))
-        if len(query_embedding) != self.profile.dimension:
+            return self._empty_result(
+                query,
+                RetrievalStatus.EMBEDDING_ERROR,
+                _sanitized_error(exc),
+                active_collection_name=collection_name,
+                provider_dimension_before_embed=provider_dimension_before_embed,
+                active_collection_stored_dimension=collection_stored_dimension,
+                chroma_collection_count=collection_count,
+            )
+        query_dimension = len(query_embedding)
+        self._refresh_profile_dimension_if_needed(collection_stored_dimension, query_dimension)
+        active_dimension = self.profile.dimension
+        logger.info(
+            "Retrieval query profile: collection=%s provider=%s model=%s provider_dimension_before_embed=%s query_dimension=%s active_dimension=%s stored_dimension=%s collection_count=%s",
+            collection_name,
+            self.profile.provider,
+            self.profile.model,
+            provider_dimension_before_embed,
+            query_dimension,
+            active_dimension,
+            collection_stored_dimension,
+            collection_count,
+        )
+        if query_dimension != active_dimension:
             return self._empty_result(
                 query,
                 RetrievalStatus.CONFIGURATION_ERROR,
-                f"Query embedding dimension {len(query_embedding)} does not match active profile dimension {self.profile.dimension}.",
-                query_embedding_dimension=len(query_embedding),
+                (
+                    "Query embedding dimension does not match active vector profile "
+                    f"(provider={self.profile.provider}, model={self.profile.model}, "
+                    f"query_dimension={query_dimension}, active_profile_dimension={active_dimension}, "
+                    f"active_collection={collection_name})."
+                ),
+                query_embedding_dimension=query_dimension,
+                active_collection_name=collection_name,
+                provider_dimension_before_embed=provider_dimension_before_embed,
+                active_collection_stored_dimension=collection_stored_dimension,
+                chroma_collection_count=collection_count,
             )
 
         try:
             raw_results = self.vector_store.search(query_embedding, max(query.fetch_k, query.top_k))
         except VectorIndexNotReadyError as exc:
-            return self._empty_result(query, RetrievalStatus.NOT_READY, str(exc), query_embedding_dimension=len(query_embedding))
+            return self._empty_result(
+                query,
+                RetrievalStatus.NOT_READY,
+                str(exc),
+                query_embedding_dimension=query_dimension,
+                active_collection_name=collection_name,
+                provider_dimension_before_embed=provider_dimension_before_embed,
+                active_collection_stored_dimension=collection_stored_dimension,
+                chroma_collection_count=collection_count,
+            )
         except RuntimeError as exc:
-            return self._empty_result(query, RetrievalStatus.SEARCH_ERROR, _sanitized_error(exc), query_embedding_dimension=len(query_embedding))
+            return self._empty_result(
+                query,
+                RetrievalStatus.SEARCH_ERROR,
+                _sanitized_error(exc),
+                query_embedding_dimension=query_dimension,
+                active_collection_name=collection_name,
+                provider_dimension_before_embed=provider_dimension_before_embed,
+                active_collection_stored_dimension=collection_stored_dimension,
+                chroma_collection_count=collection_count,
+            )
+        logger.info(
+            "Retrieval Chroma search complete: collection=%s raw_returned=%s",
+            collection_name,
+            len(raw_results),
+        )
 
         chunks = self._chunks_from_search_results(raw_results)
         filtered = [chunk for chunk in chunks if passes_filters(chunk, query)]
@@ -107,6 +185,11 @@ class Retriever:
                 active_provider=self.profile.provider,
                 active_model=self.profile.model,
                 active_dimension=self.profile.dimension,
+                active_collection_name=collection_name,
+                provider_dimension_before_embed=provider_dimension_before_embed,
+                active_collection_stored_dimension=collection_stored_dimension,
+                chroma_collection_count=collection_count,
+                raw_returned=len(raw_results),
                 fetched=len(raw_results),
                 after_filters=len(filtered),
                 after_deduplication=len(deduplicated),
@@ -225,13 +308,61 @@ class Retriever:
             )
         return tuple(output)
 
-    def _profile_error(self) -> str | None:
+    def _pre_embedding_profile_error(self) -> str | None:
         if self.embedding_provider.provider_name() != self.profile.provider:
             return "Embedding provider does not match the active vector profile."
         if self.embedding_provider.model_name() != self.profile.model:
             return "Embedding model does not match the active vector profile."
-        if self.embedding_provider.dimension() != self.profile.dimension:
-            return "Embedding dimension does not match the active vector profile."
+        return None
+
+    def _refresh_profile_dimension_if_needed(self, collection_stored_dimension: int | None, query_dimension: int) -> None:
+        if self.profile.dimension > 0:
+            return
+        refreshed_dimension = collection_stored_dimension or latest_embedding_dimension(
+            self.database_path,
+            self.profile.provider,
+            self.profile.model,
+        ) or query_dimension
+        self.profile = EmbeddingProfile(
+            provider=self.profile.provider,
+            model=self.profile.model,
+            dimension=refreshed_dimension,
+        )
+        update_store_profile = getattr(self.vector_store, "update_profile", None)
+        if callable(update_store_profile):
+            update_store_profile(self.profile)
+        logger.info(
+            "Retrieval profile dimension refreshed: provider=%s model=%s dimension=%s",
+            self.profile.provider,
+            self.profile.model,
+            self.profile.dimension,
+        )
+
+    def _provider_dimension(self) -> int | None:
+        try:
+            return int(self.embedding_provider.dimension())
+        except (TypeError, ValueError, RuntimeError):
+            return None
+
+    def _active_collection_name(self) -> str:
+        return str(getattr(self.vector_store, "collection_name", ""))
+
+    def _collection_count(self) -> int | None:
+        try:
+            return int(self.vector_store.count())
+        except (TypeError, ValueError, RuntimeError):
+            return None
+
+    def _active_collection_stored_dimension(self, collection_name: str) -> int | None:
+        try:
+            statistics = self.vector_store.statistics_for_collection(collection_name)
+        except (AttributeError, RuntimeError):
+            try:
+                statistics = self.vector_store.statistics()
+            except RuntimeError:
+                return None
+        if len(statistics.dimension_counts) == 1:
+            return next(iter(statistics.dimension_counts))
         return None
 
     def _empty_result(
@@ -240,6 +371,10 @@ class Retriever:
         status: RetrievalStatus,
         message: str,
         query_embedding_dimension: int | None = None,
+        active_collection_name: str | None = None,
+        provider_dimension_before_embed: int | None = None,
+        active_collection_stored_dimension: int | None = None,
+        chroma_collection_count: int | None = None,
     ) -> RetrievalResult:
         return RetrievalResult(
             query=query,
@@ -251,6 +386,10 @@ class Retriever:
                 active_provider=self.profile.provider,
                 active_model=self.profile.model,
                 active_dimension=self.profile.dimension,
+                active_collection_name=active_collection_name or self._active_collection_name(),
+                provider_dimension_before_embed=provider_dimension_before_embed,
+                active_collection_stored_dimension=active_collection_stored_dimension,
+                chroma_collection_count=chroma_collection_count,
             ),
         )
 

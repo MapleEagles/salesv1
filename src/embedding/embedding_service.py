@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import sqlite3
 from pathlib import Path
 from typing import Callable
@@ -20,6 +21,7 @@ from src.services.document_service import utc_now_iso
 
 
 ProgressCallback = Callable[[int, int], None]
+logger = logging.getLogger(__name__)
 
 
 class EmbeddingService:
@@ -32,14 +34,24 @@ class EmbeddingService:
         self.database_path = database_path
         self.config = config or get_embedding_config()
         if provider is None:
-            from src.embedding.openai_provider import OpenAIEmbeddingProvider
-
-            self.provider = OpenAIEmbeddingProvider(self.config)
+            self.provider = self._provider_from_config()
         else:
             self.provider = provider
 
     def initialize(self) -> None:
         initialize_database(self.database_path)
+
+    def _provider_from_config(self) -> EmbeddingProvider:
+        provider_name = self.config.provider.strip().lower()
+        if provider_name == "openai":
+            from src.embedding.openai_provider import OpenAIEmbeddingProvider
+
+            return OpenAIEmbeddingProvider(self.config)
+        if provider_name == "ollama":
+            from src.embedding.ollama_provider import OllamaEmbeddingProvider
+
+            return OllamaEmbeddingProvider(self.config)
+        raise RuntimeError("Unsupported embedding provider. Use 'openai' or 'ollama'.")
 
     def generate_for_document(
         self,
@@ -54,6 +66,15 @@ class EmbeddingService:
         if include_stale:
             targets.extend(chunk for chunk in chunks if statuses[chunk["id"]] == EmbeddingStatus.STALE)
         skipped_valid = sum(1 for chunk in chunks if statuses[chunk["id"]] == EmbeddingStatus.VALID)
+        logger.info(
+            "Embedding request count: document_id=%s total_chunks=%s requested=%s skipped_valid=%s provider=%s model=%s",
+            document_id,
+            len(chunks),
+            len(targets),
+            skipped_valid,
+            self.provider.provider_name(),
+            self.provider.model_name(),
+        )
         embedded = self._embed_chunks(targets, progress_callback)
         return EmbeddingBuildSummary(
             self.provider.provider_name(),
@@ -102,13 +123,16 @@ class EmbeddingService:
         with connect_database(self.database_path) as connection:
             row = connection.execute(
                 """
-                SELECT content_hash FROM chunk_embeddings
+                SELECT content_hash, embedding_dimension FROM chunk_embeddings
                 WHERE chunk_id = ? AND provider = ? AND model_name = ?
                 """,
                 (chunk["id"], self.provider.provider_name(), self.provider.model_name()),
             ).fetchone()
         if row is None:
             return EmbeddingStatus.MISSING
+        expected_dimension = self.provider.dimension()
+        if expected_dimension and int(row["embedding_dimension"] or 0) != expected_dimension:
+            return EmbeddingStatus.STALE
         if row["content_hash"] != chunk["content_hash"]:
             return EmbeddingStatus.STALE
         return EmbeddingStatus.VALID
@@ -163,6 +187,8 @@ class EmbeddingService:
         for row in rows:
             if row["provider"] is None:
                 status = EmbeddingStatus.MISSING
+            elif self.provider.dimension() and int(row["embedding_dimension"] or 0) != self.provider.dimension():
+                status = EmbeddingStatus.STALE
             elif row["embedding_hash"] != row["chunk_hash"]:
                 status = EmbeddingStatus.STALE
             else:
@@ -271,6 +297,9 @@ class EmbeddingService:
     def _status_from_embedding_row(self, chunk: sqlite3.Row, row: sqlite3.Row | None) -> EmbeddingStatus:
         if row is None:
             return EmbeddingStatus.MISSING
+        expected_dimension = self.provider.dimension()
+        if expected_dimension and int(row["embedding_dimension"] or 0) != expected_dimension:
+            return EmbeddingStatus.STALE
         if row["content_hash"] != chunk["content_hash"]:
             return EmbeddingStatus.STALE
         return EmbeddingStatus.VALID
@@ -278,13 +307,16 @@ class EmbeddingService:
     def _embedding_status_for_chunk_with_connection(self, connection: sqlite3.Connection, chunk: sqlite3.Row) -> EmbeddingStatus:
         row = connection.execute(
             """
-            SELECT content_hash FROM chunk_embeddings
+            SELECT content_hash, embedding_dimension FROM chunk_embeddings
             WHERE chunk_id = ? AND provider = ? AND model_name = ?
             """,
             (chunk["id"], self.provider.provider_name(), self.provider.model_name()),
         ).fetchone()
         if row is None:
             return EmbeddingStatus.MISSING
+        expected_dimension = self.provider.dimension()
+        if expected_dimension and int(row["embedding_dimension"] or 0) != expected_dimension:
+            return EmbeddingStatus.STALE
         if row["content_hash"] != chunk["content_hash"]:
             return EmbeddingStatus.STALE
         return EmbeddingStatus.VALID

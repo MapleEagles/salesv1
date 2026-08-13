@@ -4,7 +4,13 @@ import math
 from pathlib import Path
 
 from src.database import connect_database, initialize_database
+from src.embedding.config import EmbeddingConfig
+from src.embedding.embedding_service import EmbeddingService
 from src.embedding.models import encode_embedding
+from src.indexing.index_state import IndexStateService
+from src.indexing.rebuild_service import IndexRebuildService
+from src.services.document_service import DocumentCategory, DocumentRecord
+from src.vector_index.active_collection import ActiveCollectionProvider
 from src.vector_index.config import CHROMA_COLLECTION_NAME_MAX_LENGTH, VectorIndexConfig, build_collection_name
 from src.vector_index.chroma_store import ChromaVectorStore
 from src.vector_index.index_service import IndexService
@@ -35,29 +41,35 @@ class MemoryVectorStore:
         self.collections.setdefault(self.collection_name, {})
         self.created = True
 
+    def create_collection(self, collection_name: str) -> None:
+        self.collections.setdefault(collection_name, {})
+        self.created = True
+
     def delete_index(self) -> None:
         self.collections.pop(self.collection_name, None)
         self.created = False
 
-    def index_embeddings(self, records: list[VectorRecord]) -> int:
+    def index_embeddings(self, records: list[VectorRecord], collection_name: str | None = None) -> int:
         indexed = 0
+        target_records = self.collections.setdefault(collection_name or self.collection_name, {})
         for record in records:
-            if record.chunk_id in self.records:
+            if record.chunk_id in target_records:
                 continue
-            self.records[record.chunk_id] = record
+            target_records[record.chunk_id] = record
             indexed += 1
         return indexed
 
-    def delete_embeddings(self, chunk_ids: list[str]) -> int:
+    def delete_embeddings(self, chunk_ids: list[str], collection_name: str | None = None) -> int:
         deleted = 0
+        target_records = self.collections.setdefault(collection_name or self.collection_name, {})
         for chunk_id in chunk_ids:
-            if chunk_id in self.records:
-                del self.records[chunk_id]
+            if chunk_id in target_records:
+                del target_records[chunk_id]
                 deleted += 1
         return deleted
 
-    def update_embedding(self, record: VectorRecord) -> None:
-        self.records[record.chunk_id] = record
+    def update_embedding(self, record: VectorRecord, collection_name: str | None = None) -> None:
+        self.collections.setdefault(collection_name or self.collection_name, {})[record.chunk_id] = record
 
     def search(self, embedding: tuple[float, ...], top_k: int) -> list[VectorSearchResult]:
         scored: list[VectorSearchResult] = []
@@ -74,6 +86,9 @@ class MemoryVectorStore:
 
     def count(self) -> int:
         return len(self.collections.get(self.collection_name, {}))
+
+    def count_collection(self, collection_name: str) -> int:
+        return len(self.collections.get(collection_name, {}))
 
     def statistics(self) -> VectorIndexStatistics:
         return self.statistics_for_collection(self.collection_name)
@@ -102,6 +117,12 @@ class MemoryVectorStore:
 
     def delete_collection(self, collection_name: str) -> None:
         self.collections.pop(collection_name, None)
+
+    def list_collection_names(self) -> list[str]:
+        return sorted(self.collections)
+
+    def update_profile(self, profile: EmbeddingProfile) -> None:
+        self.collection_name = build_collection_name("test_collection", profile.provider, profile.model, profile.dimension)
 
     def _metadata_for(self, record: VectorRecord) -> VectorMetadata:
         metadata = dict(record.metadata)
@@ -192,6 +213,50 @@ def insert_embedding(
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (f"emb-{chunk_id}", chunk_id, provider, model, len(vector), encode_embedding(vector), content_hash, now, now),
+        )
+        connection.commit()
+
+
+def insert_chunk_only(
+    database_path: Path,
+    chunk_id: str,
+    content: str,
+    content_hash: str,
+    document_id: str = "doc",
+    enabled: bool = True,
+) -> None:
+    now = "2026-01-01T00:00:00+00:00"
+    numeric_suffix = "".join(character for character in chunk_id if character.isdigit())
+    chunk_order = int(numeric_suffix) if numeric_suffix else 0
+    with connect_database(database_path) as connection:
+        connection.execute(
+            """
+            INSERT OR IGNORE INTO documents (
+                id, file_name, relative_path, category, file_size_bytes, modified_at,
+                file_hash, parse_status, discovered_at, last_seen_at, is_enabled,
+                created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (document_id, f"{document_id}.pdf", f"{document_id}.pdf", "technical", 1, now, "filehash", "SUCCESS", now, now, 1 if enabled else 0, now, now),
+        )
+        connection.execute(
+            """
+            INSERT OR IGNORE INTO document_sections (
+                id, document_id, title, normalized_title, level, order_index,
+                start_page, end_page, source_type, is_manual, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (f"section-{document_id}", document_id, "Section", "section", 1, 0, 1, 2, "manual", 1, now, now),
+        )
+        connection.execute(
+            """
+            INSERT OR REPLACE INTO knowledge_chunks (
+                id, document_id, section_id, chunk_order, chunk_type, title,
+                content, start_page, end_page, character_count, token_estimate,
+                content_hash, quality_status, is_manual, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (chunk_id, document_id, f"section-{document_id}", chunk_order, "section", f"Chunk {chunk_id}", content, 1, 2, len(content), 2, content_hash, "good", 0, now, now),
         )
         connection.commit()
 
@@ -617,6 +682,444 @@ def test_status_rendering_does_not_create_active_collection(tmp_path: Path) -> N
     service.legacy_status()
 
     assert not service.vector_store.collection_exists()
+
+
+def test_chroma_persistent_client_uses_explicit_local_settings(monkeypatch, tmp_path: Path) -> None:
+    captured: dict[str, object] = {}
+
+    def fake_persistent_client(path: str, settings: object) -> FakeChromaClient:
+        captured["path"] = path
+        captured["settings"] = settings
+        return FakeChromaClient()
+
+    monkeypatch.setenv("CHROMA_API_IMPL", "chromadb.api.fastapi.FastAPI")
+    monkeypatch.setenv("CHROMA_SERVER_HOST", "127.0.0.1")
+    monkeypatch.setenv("CHROMA_SERVER_HTTP_PORT", "8000")
+    monkeypatch.setattr("chromadb.PersistentClient", fake_persistent_client)
+
+    store = ChromaVectorStore(tmp_path, make_profile(), VectorIndexConfig(base_collection_name="test_collection"))
+    store._client()
+
+    settings = captured["settings"]
+    assert captured["path"] == str(tmp_path)
+    assert getattr(settings, "chroma_api_impl") == "chromadb.api.rust.RustBindingsAPI"
+    assert getattr(settings, "is_persistent") is True
+    assert getattr(settings, "persist_directory") == str(tmp_path)
+    assert getattr(settings, "chroma_server_host") is None
+
+
+def test_enabled_documents_returns_sqlite_rows_and_validate_collection_handles_them(tmp_path: Path) -> None:
+    service = make_service(tmp_path)
+    insert_embedding(service.database_path, "enabled_chunk_a", (0.0, 0.0, 1.0), "hash0", document_id="enabled_doc_a", enabled=True)
+    insert_embedding(service.database_path, "enabled_chunk_b", (0.0, 1.0, 0.0), "hash1", document_id="enabled_doc_b", enabled=True)
+    insert_embedding(service.database_path, "disabled_chunk", (1.0, 0.0, 0.0), "hash2", document_id="disabled_doc", enabled=False)
+
+    rows = service._enabled_documents(["enabled_doc_a", "enabled_doc_b", "disabled_doc"])
+
+    assert rows
+    assert rows[0]["id"] in {"enabled_doc_a", "enabled_doc_b"}
+    assert not hasattr(rows[0], "id")
+
+    collection_name = "validation_collection"
+    service.index_documents_to_collection(["enabled_doc_a", "enabled_doc_b"], collection_name)
+
+    report = service.validate_collection(
+        collection_name,
+        ["enabled_doc_a", "enabled_doc_b", "disabled_doc"],
+        expected_embedding_count=2,
+    )
+
+    assert report.is_valid
+
+
+def test_validate_collection_reports_unexpected_disabled_document_without_attribute_error(tmp_path: Path) -> None:
+    service = make_service(tmp_path)
+    insert_embedding(service.database_path, "enabled_chunk", (0.0, 0.0, 1.0), "hash0", document_id="enabled_doc", enabled=True)
+    insert_embedding(service.database_path, "disabled_chunk", (1.0, 0.0, 0.0), "hash1", document_id="disabled_doc", enabled=False)
+    collection_name = "validation_collection"
+    service.index_documents_to_collection(["enabled_doc"], collection_name)
+    service.vector_store.collections[collection_name]["disabled_chunk"] = VectorRecord(
+        "disabled_chunk",
+        (1.0, 0.0, 0.0),
+        "mock",
+        "mock-model",
+        "hash1",
+        {"document_id": "disabled_doc"},
+    )
+
+    report = service.validate_collection(
+        collection_name,
+        ["enabled_doc", "disabled_doc"],
+        expected_embedding_count=1,
+    )
+
+    assert "disabled_doc" in report.orphan_vectors
+
+
+class RebuildDocumentService:
+    def __init__(self, documents: list[DocumentRecord]) -> None:
+        self.documents = documents
+
+    def list_documents(self) -> list[DocumentRecord]:
+        return self.documents
+
+    def parse_document(self, document: DocumentRecord) -> object:
+        return {"document_id": document.id}
+
+
+class RebuildStructureService:
+    def detect_structure(self, document: DocumentRecord, parsed_document: object, overwrite_manual: bool = False) -> object:
+        return object()
+
+
+class RebuildChunkService:
+    def build_chunks_for_document(self, parsed_document: object, overwrite_manual: bool = False) -> object:
+        return type("ChunkResult", (), {"total_chunks": 1})()
+
+
+class RebuildEmbeddingProvider:
+    def provider_name(self) -> str:
+        return "mock"
+
+    def model_name(self) -> str:
+        return "mock-model"
+
+
+class RebuildEmbeddingService:
+    def __init__(self, database_path: Path) -> None:
+        self.database_path = database_path
+        self.provider = RebuildEmbeddingProvider()
+
+    def generate_for_document(self, document_id: str, include_stale: bool = True) -> object:
+        insert_embedding(
+            self.database_path,
+            f"{document_id}_chunk",
+            (0.0, 0.0, 1.0),
+            f"hash-{document_id}",
+            document_id=document_id,
+            enabled=True,
+        )
+        return type("EmbeddingSummary", (), {"failed_chunks": 0})()
+
+
+class RebuildMockEmbeddingProvider:
+    def __init__(self, provider: str = "ollama", model: str = "bge-m3:latest", dimension: int = 3) -> None:
+        self.provider = provider
+        self.model = model
+        self._dimension = dimension
+        self.batches: list[list[str]] = []
+
+    def embed(self, text: str) -> tuple[float, ...]:
+        return self.embed_batch([text])[0]
+
+    def embed_batch(self, texts: list[str]) -> list[tuple[float, ...]]:
+        self.batches.append(texts)
+        return [tuple(float(len(text) + offset) for offset in range(self._dimension)) for text in texts]
+
+    def dimension(self) -> int:
+        return self._dimension
+
+    def model_name(self) -> str:
+        return self.model
+
+    def provider_name(self) -> str:
+        return self.provider
+
+
+class RebuildNoOpChunkService:
+    def __init__(self, database_path: Path, document_id: str) -> None:
+        self.database_path = database_path
+        self.document_id = document_id
+
+    def build_chunks_for_document(self, parsed_document: object, overwrite_manual: bool = False) -> object:
+        with connect_database(self.database_path) as connection:
+            row = connection.execute(
+                "SELECT COUNT(*) AS count FROM knowledge_chunks WHERE document_id = ?",
+                (self.document_id,),
+            ).fetchone()
+        return type("ChunkResult", (), {"total_chunks": int(row["count"] or 0)})()
+
+
+class RebuildInsertingChunkService:
+    def __init__(self, database_path: Path, chunk_id: str = "unparsed_chunk") -> None:
+        self.database_path = database_path
+        self.chunk_id = chunk_id
+
+    def build_chunks_for_document(self, parsed_document: object, overwrite_manual: bool = False) -> object:
+        document_id = str(parsed_document["document_id"])
+        insert_chunk_only(self.database_path, self.chunk_id, "fresh parsed content", "hash-fresh", document_id=document_id)
+        return type("ChunkResult", (), {"total_chunks": 1})()
+
+
+class RebuildZeroEmbeddingService:
+    def __init__(self) -> None:
+        self.provider = RebuildMockEmbeddingProvider()
+        self.generated: list[str] = []
+
+    def generate_for_document(self, document_id: str, include_stale: bool = True) -> object:
+        self.generated.append(document_id)
+        return type("EmbeddingSummary", (), {"requested_chunks": 1, "embedded_chunks": 0, "skipped_valid": 0, "failed_chunks": 0})()
+
+
+def make_unparsed_document(document_id: str) -> DocumentRecord:
+    now = "2026-01-01T00:00:00+00:00"
+    return DocumentRecord(
+        id=document_id,
+        file_name=f"{document_id}.pdf",
+        relative_path=f"{document_id}.pdf",
+        category=DocumentCategory.TECHNICAL,
+        file_size_bytes=1,
+        modified_at=now,
+        file_hash=f"file-{document_id}",
+        page_count=None,
+        total_character_count=None,
+        parse_status="UNPARSED",
+        discovered_at=now,
+        last_seen_at=now,
+        last_parsed_at=None,
+        is_enabled=True,
+        notes=None,
+        created_at=now,
+        updated_at=now,
+    )
+
+
+def count_embeddings(database_path: Path, provider: str, model: str) -> int:
+    with connect_database(database_path) as connection:
+        row = connection.execute(
+            """
+            SELECT COUNT(*) AS count
+            FROM chunk_embeddings
+            WHERE provider = ? AND model_name = ?
+            """,
+            (provider, model),
+        ).fetchone()
+    return int(row["count"] or 0)
+
+
+def make_atomic_rebuild_service(
+    database_path: Path,
+    document: DocumentRecord,
+    embedding_service: object,
+    chunk_service: object,
+    profile: EmbeddingProfile,
+) -> tuple[IndexRebuildService, MemoryVectorStore, ActiveCollectionProvider]:
+    store = MemoryVectorStore("active_old")
+    store.collections["active_old"] = {}
+    index_service = IndexService(
+        database_path=database_path,
+        vector_store=store,
+        profile=profile,
+        config=VectorIndexConfig(base_collection_name="test_collection", batch_size=2),
+    )
+    active_provider = ActiveCollectionProvider(database_path)
+    active_provider.initialize_legacy_active_collection("active_old", lambda name: name == "active_old")
+    rebuild_service = IndexRebuildService(
+        document_service=RebuildDocumentService([document]),
+        structure_service=RebuildStructureService(),
+        chunk_service=chunk_service,
+        embedding_service=embedding_service,
+        index_service=index_service,
+        index_state_service=IndexStateService(database_path),
+        active_collection_provider=active_provider,
+    )
+    return rebuild_service, store, active_provider
+
+
+def test_build_index_rebuild_with_unparsed_document_passes_validation_and_switches_collection(tmp_path: Path) -> None:
+    database_path = tmp_path / "database" / "test.db"
+    initialize_database(database_path)
+    document = make_unparsed_document("unparsed_doc")
+    store = MemoryVectorStore("active_old")
+    store.collections["active_old"] = {}
+    profile = make_profile()
+    index_service = IndexService(
+        database_path=database_path,
+        vector_store=store,
+        profile=profile,
+        config=VectorIndexConfig(base_collection_name="test_collection", batch_size=2),
+    )
+    active_provider = ActiveCollectionProvider(database_path)
+    active_provider.initialize_legacy_active_collection("active_old", lambda name: name == "active_old")
+    rebuild_service = IndexRebuildService(
+        document_service=RebuildDocumentService([document]),
+        structure_service=RebuildStructureService(),
+        chunk_service=RebuildChunkService(),
+        embedding_service=RebuildEmbeddingService(database_path),
+        index_service=index_service,
+        index_state_service=IndexStateService(database_path),
+        active_collection_provider=active_provider,
+    )
+
+    result = rebuild_service.rebuild()
+
+    assert result.success
+    assert result.expected_documents == 1
+    assert result.actual_indexed_documents == 1
+    assert result.expected_vector_records == 1
+    assert result.actual_vector_records == 1
+    assert result.activation_success
+    assert result.activated_collection
+    assert active_provider.get_active_collection_name() == result.activated_collection
+    assert store.collection_exists(result.activated_collection)
+
+
+def test_rebuild_backfills_current_profile_after_provider_switch_without_deleting_openai_rows(tmp_path: Path) -> None:
+    database_path = tmp_path / "database" / "test.db"
+    initialize_database(database_path)
+    document = make_unparsed_document("doc")
+    for index in range(3):
+        insert_embedding(
+            database_path,
+            f"chunk{index}",
+            (1.0, 2.0, 3.0),
+            f"hash{index}",
+            provider="openai",
+            model="text-embedding-3-small",
+            document_id=document.id,
+        )
+        with connect_database(database_path) as connection:
+            connection.execute(
+                "UPDATE knowledge_chunks SET content = ?, content_hash = ? WHERE id = ?",
+                (f"content {index}", f"hash{index}", f"chunk{index}"),
+            )
+            connection.commit()
+    provider = RebuildMockEmbeddingProvider()
+    embedding_service = EmbeddingService(
+        database_path,
+        provider,
+        EmbeddingConfig(provider="ollama", model_name="bge-m3:latest", batch_size=2),
+    )
+    rebuild_service, store, active_provider = make_atomic_rebuild_service(
+        database_path,
+        document,
+        embedding_service,
+        RebuildNoOpChunkService(database_path, document.id),
+        EmbeddingProfile("ollama", "bge-m3:latest", 0),
+    )
+
+    result = rebuild_service.rebuild()
+
+    assert result.success
+    assert count_embeddings(database_path, "openai", "text-embedding-3-small") == 3
+    assert count_embeddings(database_path, "ollama", "bge-m3:latest") == 3
+    assert [len(batch) for batch in provider.batches] == [2, 1]
+    assert result.index_summary is not None
+    assert result.index_summary.total_embeddings == 3
+    assert result.actual_vector_records == 3
+    assert result.activated_collection == active_provider.get_active_collection_name()
+    indexed_records = store.collections[result.activated_collection]
+    assert len(indexed_records) == 3
+    assert {record.provider for record in indexed_records.values()} == {"ollama"}
+
+
+def test_rebuild_generates_only_missing_current_profile_embeddings(tmp_path: Path) -> None:
+    database_path = tmp_path / "database" / "test.db"
+    initialize_database(database_path)
+    document = make_unparsed_document("doc")
+    insert_embedding(database_path, "chunk0", (1.0, 2.0, 3.0), "hash0", provider="ollama", model="bge-m3:latest", document_id=document.id)
+    insert_chunk_only(database_path, "chunk1", "missing content", "hash1", document_id=document.id)
+    provider = RebuildMockEmbeddingProvider()
+    embedding_service = EmbeddingService(database_path, provider, EmbeddingConfig(provider="ollama", model_name="bge-m3:latest", batch_size=10))
+    rebuild_service, _, _ = make_atomic_rebuild_service(
+        database_path,
+        document,
+        embedding_service,
+        RebuildNoOpChunkService(database_path, document.id),
+        EmbeddingProfile("ollama", "bge-m3:latest", 0),
+    )
+
+    result = rebuild_service.rebuild()
+
+    assert result.success
+    assert provider.batches == [["missing content"]]
+    assert count_embeddings(database_path, "ollama", "bge-m3:latest") == 2
+    assert result.index_summary is not None
+    assert result.index_summary.total_embeddings == 2
+    assert result.index_summary.indexed == 2
+
+
+def test_rebuild_regenerates_stale_current_profile_embeddings(tmp_path: Path) -> None:
+    database_path = tmp_path / "database" / "test.db"
+    initialize_database(database_path)
+    document = make_unparsed_document("doc")
+    insert_embedding(database_path, "chunk0", (1.0, 2.0, 3.0), "old-hash", provider="ollama", model="bge-m3:latest", document_id=document.id)
+    with connect_database(database_path) as connection:
+        connection.execute(
+            "UPDATE knowledge_chunks SET content = ?, content_hash = ? WHERE id = ?",
+            ("changed content", "new-hash", "chunk0"),
+        )
+        connection.commit()
+    provider = RebuildMockEmbeddingProvider()
+    embedding_service = EmbeddingService(database_path, provider, EmbeddingConfig(provider="ollama", model_name="bge-m3:latest", batch_size=10))
+    rebuild_service, _, _ = make_atomic_rebuild_service(
+        database_path,
+        document,
+        embedding_service,
+        RebuildNoOpChunkService(database_path, document.id),
+        EmbeddingProfile("ollama", "bge-m3:latest", 0),
+    )
+
+    result = rebuild_service.rebuild()
+
+    assert result.success
+    assert provider.batches == [["changed content"]]
+    with connect_database(database_path) as connection:
+        row = connection.execute(
+            "SELECT content_hash FROM chunk_embeddings WHERE chunk_id = ? AND provider = ? AND model_name = ?",
+            ("chunk0", "ollama", "bge-m3:latest"),
+        ).fetchone()
+    assert row["content_hash"] == "new-hash"
+    assert result.index_summary is not None
+    assert result.index_summary.total_embeddings == 1
+
+
+def test_rebuild_fails_when_eligible_chunks_have_zero_current_profile_embeddings(tmp_path: Path) -> None:
+    database_path = tmp_path / "database" / "test.db"
+    initialize_database(database_path)
+    document = make_unparsed_document("doc")
+    insert_chunk_only(database_path, "chunk0", "content", "hash0", document_id=document.id)
+    rebuild_service, store, active_provider = make_atomic_rebuild_service(
+        database_path,
+        document,
+        RebuildZeroEmbeddingService(),
+        RebuildNoOpChunkService(database_path, document.id),
+        EmbeddingProfile("ollama", "bge-m3:latest", 0),
+    )
+    previous_active = active_provider.get_active_collection_name()
+
+    result = rebuild_service.rebuild()
+
+    assert not result.success
+    assert result.errors
+    assert "0 embeddings" in result.errors[0].message
+    assert active_provider.get_active_collection_name() == previous_active
+    assert store.collections["active_old"] == {}
+
+
+def test_unparsed_document_parse_chunk_embed_chroma_activate_pipeline(tmp_path: Path) -> None:
+    database_path = tmp_path / "database" / "test.db"
+    initialize_database(database_path)
+    document = make_unparsed_document("unparsed_doc")
+    provider = RebuildMockEmbeddingProvider()
+    embedding_service = EmbeddingService(database_path, provider, EmbeddingConfig(provider="ollama", model_name="bge-m3:latest", batch_size=10))
+    rebuild_service, store, active_provider = make_atomic_rebuild_service(
+        database_path,
+        document,
+        embedding_service,
+        RebuildInsertingChunkService(database_path),
+        EmbeddingProfile("ollama", "bge-m3:latest", 0),
+    )
+
+    result = rebuild_service.rebuild()
+
+    assert result.success
+    assert provider.batches == [["fresh parsed content"]]
+    assert result.expected_vector_records == 1
+    assert result.actual_vector_records == 1
+    assert result.activation_success
+    assert active_provider.get_active_collection_name() == result.activated_collection
+    assert store.collection_exists(result.activated_collection)
 
 
 def test_search_before_build_gives_sanitized_not_ready_message(tmp_path: Path) -> None:

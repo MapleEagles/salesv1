@@ -1,12 +1,24 @@
 from __future__ import annotations
 
 import html
+import logging
 import re
-import sqlite3
 import time
 from dataclasses import replace
 
 import streamlit as st
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+for logger_name in (
+    "src.indexing.rebuild_service",
+    "src.services.structure_service",
+    "src.services.chunk_service",
+    "src.chunking.chunk_builder",
+    "src.embedding.embedding_service",
+    "src.vector_index.index_service",
+    "src.vector_index.chroma_store",
+):
+    logging.getLogger(logger_name).setLevel(logging.INFO)
 
 from src.config import Settings, get_settings, initialize_data_directories
 from src.chat import (
@@ -86,6 +98,7 @@ from src.customers.communications.service import CommunicationDraftServiceError,
 from src.documents.lifecycle_service import DocumentLifecycleResult, DocumentLifecycleService
 from src.documents.upload_service import DocumentUploadService, UploadBatchResult, UploadCandidate
 from src.embedding.embedding_service import EmbeddingService
+from src.embedding.dimensions import latest_embedding_dimension
 from src.indexing.index_state import IndexStateService, IndexStalenessStatus
 from src.indexing.rebuild_service import IndexRebuildProgress, IndexRebuildRequest, IndexRebuildResult, IndexRebuildService
 from src.ingestion.pdf_parser import ParsedPDFDocument
@@ -1163,7 +1176,10 @@ def render_vector_index(
     )
 
     st.subheader("Search Test")
-    st.write(openai_api_diagnostics())
+    if embedding_service.provider.provider_name() == "openai":
+        st.write(openai_api_diagnostics())
+    else:
+        st.write({"Embedding provider": "Ollama local", "OpenAI API required": "No"})
     st.write(
         {
             "active physical collection": status.collection_name,
@@ -1178,7 +1194,7 @@ def render_vector_index(
     if st.button("Search Test", disabled=not query.strip(), key="vector_index_search_test_button"):
         try:
             key_resolution = resolve_openai_api_key()
-            if not key_resolution.configured:
+            if embedding_service.provider.provider_name() == "openai" and not key_resolution.configured:
                 raise RuntimeError(MISSING_OPENAI_API_KEY_MESSAGE)
             if not index_service.vector_store.collection_exists():
                 raise RuntimeError(f"Active vector collection does not exist: {status.collection_name}")
@@ -1416,6 +1432,15 @@ def render_retrieval_diagnostics(
         col_section1, col_section2 = st.columns(2)
         col_section1.metric("Unique Sections", result.diagnostics.unique_sections)
         col_section2.metric("Section Duplicates Removed", result.diagnostics.section_duplicates_removed)
+        col_profile1, col_profile2, col_profile3, col_profile4 = st.columns(4)
+        col_profile1.metric("Provider Dimension Before Embed", result.diagnostics.provider_dimension_before_embed or "N/A")
+        col_profile2.metric("Query Dimension", result.diagnostics.query_embedding_dimension or "N/A")
+        col_profile3.metric("Active Profile Dimension", result.diagnostics.active_dimension or "N/A")
+        col_profile4.metric("Stored Dimension", result.diagnostics.active_collection_stored_dimension or "N/A")
+        col_collection1, col_collection2, col_collection3 = st.columns(3)
+        col_collection1.metric("Collection Count", result.diagnostics.chroma_collection_count if result.diagnostics.chroma_collection_count is not None else "N/A")
+        col_collection2.metric("Raw Returned", result.diagnostics.raw_returned)
+        col_collection3.metric("Active Collection", result.diagnostics.active_collection_name or "N/A")
         if validation:
             col5, col6, col7, col8 = st.columns(4)
             col5.metric("Validation", "OK" if validation.is_valid else "Check")
@@ -2260,7 +2285,9 @@ def render_chat_workspace(
         vector_count=vector_count,
         api_configured=settings.openai_api_configured,
         generation_model=default_model,
-        embedding_model=settings.openai_embedding_model,
+        embedding_model=settings.embedding_model,
+        generation_provider=settings.generation_provider,
+        embedding_provider=settings.embedding_provider,
     )
 
     col1, col2, col3 = st.columns(3)
@@ -2361,7 +2388,9 @@ def render_product_comparison_workspace(
         vector_count=vector_count,
         api_configured=settings.openai_api_configured,
         generation_model=default_model,
-        embedding_model=settings.openai_embedding_model,
+        embedding_model=settings.embedding_model,
+        generation_provider=settings.generation_provider,
+        embedding_provider=settings.embedding_provider,
     )
     col1, col2, col3 = st.columns(3)
     col1.metric("Indexed vectors", vector_count)
@@ -3245,10 +3274,15 @@ def main() -> None:
     embedding_service = EmbeddingService(database_path=database_path)
     index_state_service = IndexStateService(database_path)
     vector_index_config = get_vector_index_config()
+    embedding_dimension = embedding_service.provider.dimension() or latest_embedding_dimension(
+        database_path,
+        embedding_service.provider.provider_name(),
+        embedding_service.provider.model_name(),
+    )
     embedding_profile = EmbeddingProfile(
         provider=embedding_service.provider.provider_name(),
         model=embedding_service.provider.model_name(),
-        dimension=embedding_service.provider.dimension(),
+        dimension=embedding_dimension,
     )
     active_collection_provider = ActiveCollectionProvider(database_path)
     vector_store = ChromaVectorStore(settings.chroma_dir, embedding_profile, vector_index_config, active_collection_provider)
@@ -3305,11 +3339,11 @@ def main() -> None:
         ]
     )
 
-    st.write(f"OpenAI API 状态：{'已配置' if settings.openai_api_configured else '未配置'}")
+    st.write("AI Provider 状态")
     st.table(
         [
-            {"Configuration": name, "Status": "Configured" if configured else "Not configured"}
-            for name, configured in settings.openai_configuration_status().items()
+            {"Setting": name, "Value": value}
+            for name, value in settings.ai_provider_configuration_status().items()
         ]
     )
     st.write("当前功能说明")
@@ -3350,13 +3384,13 @@ def main() -> None:
     elif page == "Retrieval Evaluation":
         render_retrieval_evaluation(retriever)
     elif page == "Chat Workspace":
-        render_chat_workspace(rag_service, chat_service, index_service, index_state_service, settings, settings.openai_generation_model)
+        render_chat_workspace(rag_service, chat_service, index_service, index_state_service, settings, settings.generation_model)
     elif page == "Product Comparison":
-        render_product_comparison_workspace(comparison_service, chat_service, index_service, index_state_service, settings, settings.openai_generation_model)
+        render_product_comparison_workspace(comparison_service, chat_service, index_service, index_state_service, settings, settings.generation_model)
     elif page == "Customer Projects":
         render_customer_projects_workspace(customer_project_service, chat_service, customer_project_export_service, communication_draft_service)
     elif page == "RAG Debug":
-        render_rag_debug(rag_service, settings.openai_generation_model)
+        render_rag_debug(rag_service, settings.generation_model)
 
 
 if __name__ == "__main__":

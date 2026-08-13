@@ -79,6 +79,8 @@ def test_readiness_blocks_missing_index_or_config() -> None:
         api_configured=False,
         generation_model="",
         embedding_model=None,
+        generation_provider="openai",
+        embedding_provider="openai",
     )
 
     assert readiness.can_submit is False
@@ -91,6 +93,22 @@ def test_readiness_allows_configured_non_empty_index() -> None:
         api_configured=True,
         generation_model="gpt-test",
         embedding_model="embedding-test",
+        generation_provider="openai",
+        embedding_provider="openai",
+    )
+
+    assert readiness.can_submit is True
+    assert readiness.messages == ()
+
+
+def test_readiness_ollama_mode_does_not_require_openai_api_key() -> None:
+    readiness = evaluate_chat_workspace_readiness(
+        vector_count=10,
+        api_configured=False,
+        generation_model="qwen3:14b",
+        embedding_model="bge-m3:latest",
+        generation_provider="ollama",
+        embedding_provider="ollama",
     )
 
     assert readiness.can_submit is True

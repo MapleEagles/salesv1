@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 from typing import Any
 
@@ -14,6 +15,8 @@ from src.vector_index.models import (
     VectorSearchResult,
 )
 from src.vector_index.vector_store import normalize_metadata, vector_fingerprint
+
+logger = logging.getLogger(__name__)
 
 
 class ChromaVectorStore:
@@ -47,6 +50,15 @@ class ChromaVectorStore:
     def default_collection_name(self) -> str:
         return self._default_collection_name
 
+    def update_profile(self, profile: EmbeddingProfile) -> None:
+        self.profile = profile
+        self._default_collection_name = build_collection_name(
+            self.config.base_collection_name,
+            profile.provider,
+            profile.model,
+            profile.dimension,
+        )
+
     def initialize_active_collection_state(self) -> None:
         if self.active_collection_provider:
             self.active_collection_provider.initialize_legacy_active_collection(
@@ -70,12 +82,15 @@ class ChromaVectorStore:
     def index_embeddings(self, records: list[VectorRecord], collection_name: str | None = None) -> int:
         if not records:
             return 0
+        target = collection_name or self.collection_name
+        logger.info("Chroma index_embeddings start: collection=%s count=%s", target, len(records))
         collection = self._collection(collection_name)
         collection.add(
             ids=[record.chunk_id for record in records],
             embeddings=[list(record.embedding) for record in records],
             metadatas=[self._metadata_for_record(record) for record in records],
         )
+        logger.info("Chroma index_embeddings complete: collection=%s count=%s", target, len(records))
         return len(records)
 
     def delete_embeddings(self, chunk_ids: list[str], collection_name: str | None = None) -> int:
@@ -90,11 +105,14 @@ class ChromaVectorStore:
         return len(targets)
 
     def update_embedding(self, record: VectorRecord, collection_name: str | None = None) -> None:
+        target = collection_name or self.collection_name
+        logger.info("Chroma update_embedding start: collection=%s chunk_id=%s", target, record.chunk_id)
         self._collection(collection_name).upsert(
             ids=[record.chunk_id],
             embeddings=[list(record.embedding)],
             metadatas=[self._metadata_for_record(record)],
         )
+        logger.info("Chroma update_embedding complete: collection=%s chunk_id=%s", target, record.chunk_id)
 
     def search(self, embedding: tuple[float, ...], top_k: int) -> list[VectorSearchResult]:
         return self.search_collection(self.collection_name, embedding, top_k)
@@ -189,10 +207,18 @@ class ChromaVectorStore:
     def _client(self) -> Any:
         try:
             import chromadb
+            from chromadb.config import Settings
         except ImportError as exc:
             raise RuntimeError("chromadb is required for ChromaVectorStore.") from exc
         self.persist_directory.mkdir(parents=True, exist_ok=True)
-        return chromadb.PersistentClient(path=str(self.persist_directory))
+        local_settings = Settings(
+            chroma_api_impl="chromadb.api.rust.RustBindingsAPI",
+            chroma_server_host=None,
+            chroma_server_http_port=None,
+            is_persistent=True,
+            persist_directory=str(self.persist_directory),
+        )
+        return chromadb.PersistentClient(path=str(self.persist_directory), settings=local_settings)
 
     def _collection(self, collection_name: str | None = None) -> Any:
         return self._client().get_or_create_collection(

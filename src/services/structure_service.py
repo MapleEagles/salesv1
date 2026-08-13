@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import sqlite3
 from dataclasses import replace
 from pathlib import Path
@@ -18,6 +19,8 @@ from src.structure.models import (
 )
 from src.structure.section_builder import build_section_tree, evaluate_candidates, prefer_toc_and_heading_candidates
 from src.structure.toc_detector import detect_toc_entries
+
+logger = logging.getLogger(__name__)
 
 
 class StructureService:
@@ -45,9 +48,25 @@ class StructureService:
             max(1, parsed_document.summary.page_count),
             reliable_toc_titles=toc_titles,
         )
+        if not sections and parsed_document.summary.total_characters > 0 and parsed_document.summary.page_count > 0:
+            sections = (
+                inferred_full_document_section(
+                    document.id,
+                    parsed_document.summary.file_name,
+                    parsed_document.summary.page_count,
+                ),
+            )
+            logger.info(
+                "Structure fallback section created: document_id=%s pages=%s characters=%s",
+                document.id,
+                parsed_document.summary.page_count,
+                parsed_document.summary.total_characters,
+            )
         status = StructureStatus.SUCCESS if sections else StructureStatus.EMPTY
         warnings = tuple(toc_result.warnings + heading_result.warnings)
-        if not sections and parsed_document.summary.page_count:
+        if len(sections) == 1 and sections[0].source_type == SectionSourceType.INFERRED:
+            warnings = warnings + ("No reliable document structure was detected; using full-document fallback section.",)
+        elif not sections and parsed_document.summary.page_count:
             warnings = warnings + ("No reliable document structure was detected.",)
 
         structure = DocumentStructure(
@@ -297,4 +316,22 @@ def section_from_row(row: sqlite3.Row) -> DocumentSection:
         source_type=SectionSourceType(row["source_type"]),
         confidence=row["confidence"],
         is_manual=bool(row["is_manual"]),
+    )
+
+
+def inferred_full_document_section(document_id: str, file_name: str, page_count: int) -> DocumentSection:
+    title = Path(file_name).stem or "Full Document"
+    return DocumentSection(
+        id=stable_section_id(document_id, 1, f"inferred:{title}", 1),
+        document_id=document_id,
+        parent_section_id=None,
+        title=title,
+        normalized_title=normalize_title(title),
+        level=1,
+        order_index=0,
+        start_page=1,
+        end_page=max(1, page_count),
+        source_type=SectionSourceType.INFERRED,
+        confidence=0.5,
+        is_manual=False,
     )

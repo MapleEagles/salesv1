@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import sqlite3
+import logging
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Callable
 
+from src.embedding.dimensions import latest_embedding_dimension
 from src.embedding.embedding_service import EmbeddingService
 from src.indexing.index_state import IndexStateService
 from src.services.chunk_service import ChunkService
@@ -16,6 +18,7 @@ from src.vector_index.models import VectorIndexBuildSummary, VectorValidationRep
 
 
 ProgressCallback = Callable[["IndexRebuildProgress"], None]
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -163,11 +166,38 @@ class IndexRebuildService:
 
         try:
             eligible_document_ids = [document.id for document in eligible_documents]
+            self._refresh_index_profile_dimension()
+            eligible_chunk_count = self._eligible_chunk_count(eligible_document_ids)
+            current_profile_embedding_count = self._current_profile_embedding_count(eligible_document_ids)
+            logger.info(
+                "Index rebuild eligible_document_ids: count=%s ids=%s eligible_chunks=%s current_profile_embeddings=%s",
+                len(eligible_document_ids),
+                eligible_document_ids,
+                eligible_chunk_count,
+                current_profile_embedding_count,
+            )
+            if eligible_chunk_count > 0 and current_profile_embedding_count == 0:
+                errors.append(
+                    IndexRebuildError(
+                        "embed",
+                        "Current embedding profile produced 0 embeddings for eligible chunks. Check embedding provider, model, and logs.",
+                    )
+                )
+                return self._result(started_at, start_time, documents, eligible_documents, skipped_documents, total_chunks, None, warnings, errors, False, None)
             staging_collection = self.active_collection_provider.allocate_staging_collection_name()
             self._emit(progress_callback, "stage", "Creating staging vector index.", percent=0.80)
             self.index_service.vector_store.create_collection(staging_collection)
             self._emit(progress_callback, "index", "Writing vectors into staging index.", percent=0.86)
             index_summary = self.index_service.index_documents_to_collection(eligible_document_ids, staging_collection)
+            logger.info(
+                "Index rebuild vector write summary: collection=%s total_embeddings=%s indexed=%s failed=%s skipped_valid=%s reindexed_stale=%s",
+                staging_collection,
+                index_summary.total_embeddings,
+                index_summary.indexed,
+                index_summary.failed,
+                index_summary.skipped_valid,
+                index_summary.reindexed_stale,
+            )
             if index_summary.failed:
                 errors.append(IndexRebuildError("index", f"Vector index failed to write {index_summary.failed} vector(s)."))
                 abandoned_staging_cleaned = self._cleanup_staging(staging_collection, cleanup_warnings)
@@ -191,6 +221,12 @@ class IndexRebuildService:
 
             expected_vector_records = index_summary.total_embeddings
             actual_vector_records = self.index_service.indexed_record_count(staging_collection)
+            logger.info(
+                "Index rebuild expected_vector_records: collection=%s expected=%s actual=%s",
+                staging_collection,
+                expected_vector_records,
+                actual_vector_records,
+            )
             validation = self.index_service.validate_collection(staging_collection, eligible_document_ids, expected_vector_records)
             if not validation.is_valid:
                 errors.append(IndexRebuildError("validate", validation_error_message(validation)))
@@ -241,8 +277,14 @@ class IndexRebuildService:
                 )
 
             self._emit(progress_callback, "activate", "Activating staged vector index.", percent=0.95)
+            logger.info("Index rebuild collection activate start: collection=%s", staging_collection)
             active_state = self.active_collection_provider.activate_collection(staging_collection, "fresh")
             active_generation = active_state.active_generation
+            logger.info(
+                "Index rebuild collection activate complete: collection=%s generation=%s",
+                staging_collection,
+                active_generation,
+            )
             self._cleanup_obsolete_collections(cleanup_warnings)
         except (RuntimeError, sqlite3.DatabaseError) as exc:
             errors.append(IndexRebuildError("index", sanitize_rebuild_error(exc)))
@@ -328,6 +370,24 @@ class IndexRebuildService:
         try:
             self._emit(progress_callback, "index", "Writing vector index.", percent=0.85)
             eligible_document_ids = [document.id for document in eligible_documents]
+            self._refresh_index_profile_dimension()
+            eligible_chunk_count = self._eligible_chunk_count(eligible_document_ids)
+            current_profile_embedding_count = self._current_profile_embedding_count(eligible_document_ids)
+            logger.info(
+                "Index rebuild eligible_document_ids: count=%s ids=%s eligible_chunks=%s current_profile_embeddings=%s",
+                len(eligible_document_ids),
+                eligible_document_ids,
+                eligible_chunk_count,
+                current_profile_embedding_count,
+            )
+            if eligible_chunk_count > 0 and current_profile_embedding_count == 0:
+                errors.append(
+                    IndexRebuildError(
+                        "embed",
+                        "Current embedding profile produced 0 embeddings for eligible chunks. Check embedding provider, model, and logs.",
+                    )
+                )
+                return self._result(started_at, start_time, documents, eligible_documents, skipped_documents, total_chunks, collection_name, warnings, errors, False, index_summary)
             index_summary = self.index_service.index_documents(eligible_document_ids)
             collection_name = index_summary.collection_name
             if index_summary.failed:
@@ -364,10 +424,30 @@ class IndexRebuildService:
                     total=len(eligible_documents),
                     percent=0.15 + 0.35 * ((index - 1) / len(eligible_documents)),
                 )
+                logger.info(
+                    "Index rebuild parser start: document_id=%s file_name=%s relative_path=%s",
+                    document.id,
+                    document.file_name,
+                    document.relative_path,
+                )
                 parsed_document = self.document_service.parse_document(document)
+                logger.info(
+                    "Index rebuild parser complete: document_id=%s pages=%s characters=%s status=%s returned_type=%s",
+                    document.id,
+                    parsed_page_count(parsed_document),
+                    parsed_character_count(parsed_document),
+                    parsed_status(parsed_document),
+                    type(parsed_document).__name__,
+                )
                 self.structure_service.detect_structure(document, parsed_document, overwrite_manual=False)
                 chunk_result = self.chunk_service.build_chunks_for_document(parsed_document, overwrite_manual=False)
                 total_chunks += chunk_result.total_chunks
+                logger.info(
+                    "Index rebuild chunk count: document_id=%s chunks=%s running_total=%s",
+                    document.id,
+                    chunk_result.total_chunks,
+                    total_chunks,
+                )
                 self._emit(
                     progress_callback,
                     "embed",
@@ -377,6 +457,14 @@ class IndexRebuildService:
                     percent=0.50 + 0.25 * ((index - 1) / len(eligible_documents)),
                 )
                 embedding_summary = self.embedding_service.generate_for_document(document.id, include_stale=True)
+                logger.info(
+                    "Index rebuild embedding summary: document_id=%s requested=%s embedded=%s skipped_valid=%s failed=%s",
+                    document.id,
+                    getattr(embedding_summary, "requested_chunks", "unknown"),
+                    getattr(embedding_summary, "embedded_chunks", "unknown"),
+                    getattr(embedding_summary, "skipped_valid", "unknown"),
+                    embedding_summary.failed_chunks,
+                )
                 if embedding_summary.failed_chunks:
                     errors.append(IndexRebuildError("embed", f"Embedding generation failed for {embedding_summary.failed_chunks} chunk(s).", document.id))
             except (RuntimeError, ValueError, OSError, sqlite3.DatabaseError) as exc:
@@ -472,6 +560,32 @@ class IndexRebuildService:
         if progress_callback:
             progress_callback(IndexRebuildProgress(stage, message, completed, total, percent))
 
+    def _refresh_index_profile_dimension(self) -> None:
+        provider = self.embedding_service.provider.provider_name()
+        model = self.embedding_service.provider.model_name()
+        provider_dimension = getattr(self.embedding_service.provider, "dimension", None)
+        dimension = provider_dimension() if callable(provider_dimension) else 0
+        if dimension <= 0:
+            database_path = getattr(self.index_service, "database_path", None)
+            if database_path is None:
+                return
+            dimension = latest_embedding_dimension(database_path, provider, model)
+        refresh_profile_dimension = getattr(self.index_service, "refresh_profile_dimension", None)
+        if callable(refresh_profile_dimension):
+            refresh_profile_dimension(dimension)
+
+    def _eligible_chunk_count(self, document_ids: list[str]) -> int:
+        eligible_chunk_count = getattr(self.index_service, "eligible_chunk_count", None)
+        if callable(eligible_chunk_count):
+            return int(eligible_chunk_count(document_ids))
+        return 0
+
+    def _current_profile_embedding_count(self, document_ids: list[str]) -> int:
+        current_profile_embedding_count = getattr(self.index_service, "current_profile_embedding_count", None)
+        if callable(current_profile_embedding_count):
+            return int(current_profile_embedding_count(document_ids))
+        return 0
+
 
 def validation_error_message(report: VectorValidationReport) -> str:
     parts = []
@@ -495,6 +609,22 @@ def sanitize_rebuild_error(exc: BaseException) -> str:
     if looks_like_absolute_path(raw) or "sk-" in raw:
         return "Vector index rebuild failed. Check the application logs for details."
     return raw[:240]
+
+
+def parsed_page_count(parsed_document: object) -> object:
+    summary = getattr(parsed_document, "summary", None)
+    return getattr(summary, "page_count", "unknown")
+
+
+def parsed_character_count(parsed_document: object) -> object:
+    summary = getattr(parsed_document, "summary", None)
+    return getattr(summary, "total_characters", "unknown")
+
+
+def parsed_status(parsed_document: object) -> object:
+    summary = getattr(parsed_document, "summary", None)
+    status = getattr(summary, "parse_status", "unknown")
+    return getattr(status, "value", status)
 
 
 def looks_like_absolute_path(message: str) -> bool:

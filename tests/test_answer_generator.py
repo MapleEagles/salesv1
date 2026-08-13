@@ -124,7 +124,7 @@ def test_default_generation_model_is_passed_to_responses_create(monkeypatch) -> 
 def test_blank_model_is_rejected_before_api_call() -> None:
     client = FakeClient(make_response("Answer [E1]"))
 
-    with pytest.raises(AnswerGenerationError, match="OPENAI_GENERATION_MODEL"):
+    with pytest.raises(AnswerGenerationError, match="Configured generation model"):
         AnswerGenerator(client=client).generate(AnswerGenerationRequest(prompt=make_prompt(), model="   "))
 
     assert client.responses.calls == []

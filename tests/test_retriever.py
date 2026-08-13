@@ -41,13 +41,34 @@ class MockEmbeddingProvider:
         return self._provider
 
 
+class LazyDimensionEmbeddingProvider(MockEmbeddingProvider):
+    def __init__(self, provider: str = "ollama", model: str = "bge-m3:latest", actual_dimension: int = 1024) -> None:
+        super().__init__(provider=provider, model=model, dimension=actual_dimension)
+        self.initialized = False
+
+    def embed(self, text: str) -> tuple[float, ...]:
+        self.initialized = True
+        return super().embed(text)
+
+    def dimension(self) -> int:
+        return self._dimension if self.initialized else 0
+
+
 class MockVectorStore:
-    def __init__(self, results: list[VectorSearchResult] | None = None, exists: bool = True, fail: bool = False) -> None:
+    def __init__(
+        self,
+        results: list[VectorSearchResult] | None = None,
+        exists: bool = True,
+        fail: bool = False,
+        dimension_counts: dict[int, int] | None = None,
+    ) -> None:
         self.results = results or []
         self.exists = exists
         self.fail = fail
+        self.dimension_counts = dimension_counts or {}
         self.search_calls: list[tuple[tuple[float, ...], int]] = []
         self.collection_name = "mock_collection"
+        self.profile_updates: list[EmbeddingProfile] = []
 
     def create_index(self) -> None:
         pass
@@ -76,13 +97,16 @@ class MockVectorStore:
         return len(self.results) if self.exists else 0
 
     def statistics(self) -> VectorIndexStatistics:
-        return VectorIndexStatistics("mock_collection", self.count(), {}, {}, {}, {})
+        return VectorIndexStatistics("mock_collection", self.count(), {}, {}, self.dimension_counts, {})
 
     def collection_exists(self, collection_name: str | None = None) -> bool:
         return self.exists
 
     def statistics_for_collection(self, collection_name: str) -> VectorIndexStatistics:
         return self.statistics()
+
+    def update_profile(self, profile: EmbeddingProfile) -> None:
+        self.profile_updates.append(profile)
 
     def delete_collection(self, collection_name: str) -> None:
         pass
@@ -425,6 +449,138 @@ def test_missing_api_key_for_openai_provider(monkeypatch: pytest.MonkeyPatch, tm
     assert result.diagnostics.status == RetrievalStatus.CONFIGURATION_ERROR
     assert "No OpenAI API key is configured" in result.diagnostics.message
     assert provider.calls == []
+
+
+def test_ollama_lazy_dimension_embeds_before_dimension_validation_and_searches(tmp_path: Path) -> None:
+    provider = LazyDimensionEmbeddingProvider(actual_dimension=1024)
+    store = MockVectorStore([vector_result("chunk0", 0.1)], dimension_counts={1024: 1})
+    retriever = make_retriever(
+        tmp_path,
+        provider=provider,
+        store=store,
+        profile=EmbeddingProfile("ollama", "bge-m3:latest", 1024),
+    )
+    insert_chunk(retriever.database_path, "chunk0", "evidence")
+
+    result = retriever.retrieve(RetrievalQuery("query"))
+
+    assert result.diagnostics.status == RetrievalStatus.SUCCESS
+    assert provider.calls == ["query"]
+    assert store.search_calls
+    assert result.diagnostics.provider_dimension_before_embed == 0
+    assert result.diagnostics.query_embedding_dimension == 1024
+    assert result.diagnostics.active_dimension == 1024
+    assert "dimension does not match" not in result.diagnostics.message
+
+
+def test_true_query_dimension_mismatch_fails_before_chroma_query(tmp_path: Path) -> None:
+    provider = MockEmbeddingProvider(provider="ollama", model="bge-m3:latest", dimension=768)
+    store = MockVectorStore([vector_result("chunk0", 0.1)], dimension_counts={1024: 1})
+    retriever = make_retriever(
+        tmp_path,
+        provider=provider,
+        store=store,
+        profile=EmbeddingProfile("ollama", "bge-m3:latest", 1024),
+    )
+
+    result = retriever.retrieve(RetrievalQuery("query"))
+
+    assert result.diagnostics.status == RetrievalStatus.CONFIGURATION_ERROR
+    assert "provider=ollama" in result.diagnostics.message
+    assert "model=bge-m3:latest" in result.diagnostics.message
+    assert "query_dimension=768" in result.diagnostics.message
+    assert "active_profile_dimension=1024" in result.diagnostics.message
+    assert "active_collection=mock_collection" in result.diagnostics.message
+    assert store.search_calls == []
+
+
+def test_provider_mismatch_fails_before_embedding_or_search(tmp_path: Path) -> None:
+    provider = MockEmbeddingProvider(provider="openai", model="bge-m3:latest", dimension=1024)
+    store = MockVectorStore([vector_result("chunk0", 0.1)], dimension_counts={1024: 1})
+    retriever = make_retriever(
+        tmp_path,
+        provider=provider,
+        store=store,
+        profile=EmbeddingProfile("ollama", "bge-m3:latest", 1024),
+    )
+
+    result = retriever.retrieve(RetrievalQuery("query"))
+
+    assert result.diagnostics.status == RetrievalStatus.CONFIGURATION_ERROR
+    assert result.diagnostics.message == "Embedding provider does not match the active vector profile."
+    assert provider.calls == []
+    assert store.search_calls == []
+
+
+def test_model_mismatch_fails_before_embedding_or_search(tmp_path: Path) -> None:
+    provider = MockEmbeddingProvider(provider="ollama", model="other-model", dimension=1024)
+    store = MockVectorStore([vector_result("chunk0", 0.1)], dimension_counts={1024: 1})
+    retriever = make_retriever(
+        tmp_path,
+        provider=provider,
+        store=store,
+        profile=EmbeddingProfile("ollama", "bge-m3:latest", 1024),
+    )
+
+    result = retriever.retrieve(RetrievalQuery("query"))
+
+    assert result.diagnostics.status == RetrievalStatus.CONFIGURATION_ERROR
+    assert result.diagnostics.message == "Embedding model does not match the active vector profile."
+    assert provider.calls == []
+    assert store.search_calls == []
+
+
+def test_zero_profile_dimension_refreshes_from_active_collection_metadata_and_retrieves(tmp_path: Path) -> None:
+    provider = LazyDimensionEmbeddingProvider(actual_dimension=1024)
+    store = MockVectorStore([vector_result("chunk0", 0.1)], dimension_counts={1024: 1})
+    retriever = make_retriever(
+        tmp_path,
+        provider=provider,
+        store=store,
+        profile=EmbeddingProfile("ollama", "bge-m3:latest", 0),
+    )
+    insert_chunk(retriever.database_path, "chunk0", "evidence")
+
+    result = retriever.retrieve(RetrievalQuery("query"))
+
+    assert result.diagnostics.status == RetrievalStatus.SUCCESS
+    assert retriever.profile.dimension == 1024
+    assert store.profile_updates[-1].dimension == 1024
+    assert result.diagnostics.active_dimension == 1024
+    assert result.diagnostics.active_collection_stored_dimension == 1024
+
+
+def test_active_collection_query_returns_fetched_and_returned_results(tmp_path: Path) -> None:
+    store = MockVectorStore([vector_result("chunk0", 0.1)], dimension_counts={3: 1})
+    retriever = make_retriever(tmp_path, store=store)
+    insert_chunk(retriever.database_path, "chunk0", "evidence")
+
+    result = retriever.retrieve(RetrievalQuery("query", top_k=1, fetch_k=1))
+
+    assert result.diagnostics.status == RetrievalStatus.SUCCESS
+    assert result.diagnostics.chroma_collection_count == 1
+    assert result.diagnostics.raw_returned == 1
+    assert result.diagnostics.fetched == 1
+    assert result.diagnostics.returned == 1
+    assert result.chunks
+
+
+def test_dimension_warning_and_validation_profile_mismatch_are_consistent(tmp_path: Path) -> None:
+    provider = MockEmbeddingProvider(provider="ollama", model="bge-m3:latest", dimension=768)
+    retriever = make_retriever(
+        tmp_path,
+        provider=provider,
+        store=MockVectorStore(dimension_counts={1024: 1}),
+        profile=EmbeddingProfile("ollama", "bge-m3:latest", 1024),
+    )
+
+    result = retriever.retrieve(RetrievalQuery("query"))
+    validation = RetrievalValidator(retriever.database_path, retriever.profile).validate(result)
+
+    assert result.diagnostics.status == RetrievalStatus.CONFIGURATION_ERROR
+    assert "Embedding dimension does not match the active vector profile." not in result.diagnostics.message
+    assert "query_dimension=768" in result.diagnostics.message
+    assert validation.profile_mismatches == []
 
 
 def test_profile_mismatch_returns_sanitized_configuration_error(tmp_path: Path) -> None:

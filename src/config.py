@@ -29,14 +29,35 @@ class Settings(BaseSettings):
     openai_chat_model: str = Field(default="gpt-4.1-mini")
     openai_generation_model: str = Field(default="gpt-4.1-mini")
     openai_embedding_model: str = Field(default="text-embedding-3-small")
+    generation_provider: str = Field(default="ollama")
+    embedding_provider: str = Field(default="ollama")
+    ollama_base_url: str = Field(default="http://127.0.0.1:11434")
+    ollama_generation_model: str = Field(default="qwen3:14b")
+    ollama_embedding_model: str = Field(default="bge-m3:latest")
     max_upload_size_mb: int = Field(default=25)
 
-    @field_validator("openai_generation_model", "openai_embedding_model")
+    @field_validator("openai_generation_model", "openai_embedding_model", "ollama_generation_model", "ollama_embedding_model")
     @classmethod
-    def validate_openai_model_name(cls, value: str) -> str:
+    def validate_model_name(cls, value: str) -> str:
         cleaned = value.strip()
         if not cleaned:
-            raise ValueError("OpenAI model names must not be blank.")
+            raise ValueError("Configured model names must not be blank.")
+        return cleaned
+
+    @field_validator("generation_provider", "embedding_provider")
+    @classmethod
+    def validate_provider_name(cls, value: str) -> str:
+        cleaned = value.strip().lower()
+        if cleaned not in {"openai", "ollama"}:
+            raise ValueError("Provider must be either 'openai' or 'ollama'.")
+        return cleaned
+
+    @field_validator("ollama_base_url")
+    @classmethod
+    def validate_ollama_base_url(cls, value: str) -> str:
+        cleaned = value.strip().rstrip("/")
+        if not cleaned:
+            raise ValueError("OLLAMA_BASE_URL must not be blank.")
         return cleaned
 
     @field_validator("max_upload_size_mb")
@@ -49,6 +70,18 @@ class Settings(BaseSettings):
     @property
     def openai_api_configured(self) -> bool:
         return bool(self.openai_api_key and self.openai_api_key.get_secret_value().strip())
+
+    @property
+    def generation_model(self) -> str:
+        if self.generation_provider == "ollama":
+            return self.ollama_generation_model
+        return self.openai_generation_model
+
+    @property
+    def embedding_model(self) -> str:
+        if self.embedding_provider == "ollama":
+            return self.ollama_embedding_model
+        return self.openai_embedding_model
 
     @field_serializer("openai_api_key", when_used="json")
     def serialize_openai_api_key(self, value: SecretStr | None) -> str | None:
@@ -71,6 +104,19 @@ class Settings(BaseSettings):
             "OPENAI_GENERATION_MODEL": bool(self.openai_generation_model.strip()),
             "OPENAI_EMBEDDING_MODEL": bool(self.openai_embedding_model.strip()),
         }
+
+    def ai_provider_configuration_status(self) -> dict[str, str]:
+        status = {
+            "Generation Provider": self.generation_provider,
+            "Generation Model": self.generation_model,
+            "Embedding Provider": self.embedding_provider,
+            "Embedding Model": self.embedding_model,
+        }
+        if self.generation_provider == "ollama" or self.embedding_provider == "ollama":
+            status["Ollama Base URL"] = self.ollama_base_url
+        if self.generation_provider == "openai" or self.embedding_provider == "openai":
+            status["OpenAI API Key"] = "configured" if self.openai_api_configured else "not configured"
+        return status
 
 
 def get_settings() -> Settings:

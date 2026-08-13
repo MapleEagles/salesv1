@@ -72,8 +72,17 @@ def _check_sqlite(temp_root: Path) -> None:
 def _check_chroma(temp_root: Path) -> None:
     import chromadb
     from chromadb.api.client import SharedSystemClient
+    from chromadb.config import Settings
 
-    client = chromadb.PersistentClient(path=str(temp_root / "chroma"))
+    chroma_path = temp_root / "chroma"
+    local_settings = Settings(
+        chroma_api_impl="chromadb.api.rust.RustBindingsAPI",
+        chroma_server_host=None,
+        chroma_server_http_port=None,
+        is_persistent=True,
+        persist_directory=str(chroma_path),
+    )
+    client = chromadb.PersistentClient(path=str(chroma_path), settings=local_settings)
     collection = client.get_or_create_collection("environment_check")
     print(f"Chroma persistent client: ok ({collection.count()} vectors)")
     SharedSystemClient.clear_system_cache()

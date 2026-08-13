@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import sqlite3
 from collections.abc import Sequence
 from pathlib import Path
@@ -20,6 +21,8 @@ from src.vector_index.models import (
     VectorSearchResult,
 )
 from src.vector_index.vector_store import VectorStore
+
+logger = logging.getLogger(__name__)
 
 
 class IndexService:
@@ -52,6 +55,12 @@ class IndexService:
         document_ids: Sequence[str],
         collection_name: str,
     ) -> VectorIndexBuildSummary:
+        logger.info(
+            "IndexService index_documents_to_collection start: collection=%s document_count=%s document_ids=%s",
+            collection_name,
+            len(document_ids),
+            list(document_ids),
+        )
         return self._index_embeddings(
             self._embedding_rows(document_ids=document_ids),
             delete_orphans=True,
@@ -122,6 +131,43 @@ class IndexService:
     def statistics(self) -> VectorIndexStatistics:
         return self.vector_store.statistics()
 
+    def refresh_profile_dimension(self, dimension: int) -> None:
+        if dimension <= 0 or dimension == self.profile.dimension:
+            return
+        self.profile = EmbeddingProfile(
+            provider=self.profile.provider,
+            model=self.profile.model,
+            dimension=dimension,
+        )
+        update_store_profile = getattr(self.vector_store, "update_profile", None)
+        if callable(update_store_profile):
+            update_store_profile(self.profile)
+        logger.info(
+            "IndexService profile dimension refreshed: provider=%s model=%s dimension=%s",
+            self.profile.provider,
+            self.profile.model,
+            self.profile.dimension,
+        )
+
+    def eligible_chunk_count(self, document_ids: Sequence[str]) -> int:
+        if not document_ids:
+            return 0
+        placeholders = ", ".join("?" for _ in document_ids)
+        with connect_database(self.database_path) as connection:
+            row = connection.execute(
+                f"""
+                SELECT COUNT(k.id) AS count
+                FROM knowledge_chunks k
+                JOIN documents d ON d.id = k.document_id
+                WHERE k.document_id IN ({placeholders}) AND d.is_enabled = 1
+                """,
+                list(document_ids),
+            ).fetchone()
+        return int(row["count"] or 0)
+
+    def current_profile_embedding_count(self, document_ids: Sequence[str]) -> int:
+        return len(self._embedding_rows(document_ids=document_ids))
+
     def indexed_document_ids(self, document_ids: Sequence[str]) -> set[str]:
         return self.indexed_document_ids_for_collection(document_ids, self.vector_store.collection_name)
 
@@ -143,13 +189,20 @@ class IndexService:
         expected_document_ids: Sequence[str],
         expected_embedding_count: int,
     ) -> VectorValidationReport:
+        logger.info(
+            "validate_collection input: collection=%s expected_document_count=%s expected_document_ids=%s expected_embedding_count=%s",
+            collection_name,
+            len(expected_document_ids),
+            list(expected_document_ids),
+            expected_embedding_count,
+        )
         expected_records = self._records_from_rows(self._embedding_rows(document_ids=expected_document_ids))
         expected_chunk_ids = {record.chunk_id for record in expected_records}
         statistics = self.vector_store.statistics_for_collection(collection_name)
         metadata_by_chunk_id = statistics.metadata_by_chunk_id
         missing_vectors = sorted(expected_chunk_ids - set(metadata_by_chunk_id))
         orphan_vectors = sorted(set(metadata_by_chunk_id) - expected_chunk_ids)
-        disabled_document_ids = set(expected_document_ids) - {document.id for document in self._enabled_documents(expected_document_ids)}
+        disabled_document_ids = set(expected_document_ids) - {document["id"] for document in self._enabled_documents(expected_document_ids)}
         unexpected_disabled = sorted(
             str(metadata.get("document_id"))
             for metadata in metadata_by_chunk_id.values()
@@ -175,7 +228,7 @@ class IndexService:
             if metadata.get("model") != record.model:
                 model_mismatches.append(chunk_id)
         record_count_mismatch = ["record_count"] if statistics.total_vectors != expected_embedding_count else []
-        return VectorValidationReport(
+        report = VectorValidationReport(
             duplicate_vectors=[],
             missing_vectors=missing_vectors,
             dimension_mismatches=sorted(set(dimension_mismatches)),
@@ -184,6 +237,19 @@ class IndexService:
             model_mismatches=sorted(set(model_mismatches)),
             collection_identity_mismatches=[] if statistics.collection_name == collection_name else ["collection_name"],
         )
+        logger.info(
+            "validate_collection output: collection=%s expected_records=%s stored_vectors=%s is_valid=%s missing=%s orphan=%s dimension_mismatch=%s provider_mismatch=%s model_mismatch=%s",
+            collection_name,
+            len(expected_records),
+            statistics.total_vectors,
+            report.is_valid,
+            len(report.missing_vectors),
+            len(report.orphan_vectors),
+            len(report.dimension_mismatches),
+            len(report.provider_mismatches),
+            len(report.model_mismatches),
+        )
+        return report
 
     def legacy_status(self) -> LegacyCollectionStatus:
         legacy_name = self.config.base_collection_name
@@ -266,6 +332,15 @@ class IndexService:
         else:
             self.vector_store.create_index()
         records = self._records_from_rows(rows)
+        logger.info(
+            "IndexService embedding rows loaded: collection=%s source_rows=%s records=%s delete_orphans=%s stale_only=%s force_all=%s",
+            target_collection_name,
+            len(rows),
+            len(records),
+            delete_orphans,
+            stale_only,
+            force_all,
+        )
         metadata_by_chunk_id = self.vector_store.statistics_for_collection(target_collection_name).metadata_by_chunk_id
         to_index: list[VectorRecord] = []
         skipped_valid = reindexed_stale = 0
@@ -284,17 +359,40 @@ class IndexService:
 
         indexed = 0
         failed = 0
+        logger.info(
+            "IndexService vector write candidates: collection=%s to_index=%s skipped_valid=%s reindexed_stale=%s existing_vectors=%s",
+            target_collection_name,
+            len(to_index),
+            skipped_valid,
+            reindexed_stale,
+            len(metadata_by_chunk_id),
+        )
         for start in range(0, len(to_index), self.config.batch_size):
             batch = to_index[start : start + self.config.batch_size]
             fresh = [record for record in batch if record.chunk_id not in metadata_by_chunk_id]
             stale = [record for record in batch if record.chunk_id in metadata_by_chunk_id]
             try:
-                indexed += self._index_records(fresh, target_collection_name)
+                fresh_written = self._index_records(fresh, target_collection_name)
+                indexed += fresh_written
                 for record in stale:
                     self._update_record(record, target_collection_name)
                     indexed += 1
+                logger.info(
+                    "IndexService Chroma upsert count: collection=%s batch_start=%s fresh=%s stale=%s written=%s",
+                    target_collection_name,
+                    start,
+                    len(fresh),
+                    len(stale),
+                    fresh_written + len(stale),
+                )
             except RuntimeError:
                 failed += len(batch)
+                logger.info(
+                    "IndexService Chroma upsert failed: collection=%s batch_start=%s batch_size=%s",
+                    target_collection_name,
+                    start,
+                    len(batch),
+                )
                 continue
 
         deleted_orphans = 0

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import re
 
 from src.chunking.block_detector import segment_text_units
@@ -20,6 +21,9 @@ from src.ingestion.pdf_parser import ParsedPDFDocument
 from src.structure.models import DocumentSection
 
 
+logger = logging.getLogger(__name__)
+
+
 SENTENCE_SPLIT_RE = re.compile(r"(?<=[。！？；.!?;])")
 
 
@@ -37,14 +41,33 @@ class ChunkBuilder:
         chunk_order = 0
         skipped_sections = 0
         invalid_chunks = 0
+        chunker_input_characters = 0
+        candidate_count = 0
+        filtered_empty = 0
+        filtered_by_size = 0
+        filtered_duplicate = 0
+
+        logger.info(
+            "Chunker start: document_id=%s pages=%s source_characters=%s sections=%s leaf_sections=%s",
+            parsed_document.summary.document_id,
+            parsed_document.summary.page_count,
+            parsed_document.summary.total_characters,
+            len(sections),
+            len(leaf_sections),
+        )
 
         for section in sorted(leaf_sections, key=lambda item: (item.start_page, item.level, item.order_index)):
             text = section_text_from_pages(parsed_document.pages, section, repeated_lines)
+            chunker_input_characters += len(text)
             units = segment_text_units(text, section.start_page, section.end_page)
             produced = self._chunks_for_section(parsed_document.summary.document_id, section, units, chunk_order, seen_hashes)
+            candidate_count += len(produced)
             chunk_order += len(produced)
             valid_chunks = [chunk for chunk in produced if chunk.quality_status != ChunkQualityStatus.INVALID]
             invalid_chunks += len(produced) - len(valid_chunks)
+            filtered_empty += sum(1 for chunk in produced if "empty_content" in chunk.quality_flags)
+            filtered_by_size += sum(1 for chunk in produced if "too_long" in chunk.quality_flags)
+            filtered_duplicate += 0
             chunks.extend(valid_chunks)
             if not valid_chunks:
                 skipped_sections += 1
@@ -64,6 +87,18 @@ class ChunkBuilder:
                 )
             )
             warnings.extend(f"{section.title}: {flag}" for flag in quality_warnings)
+
+        logger.info(
+            "Chunker complete: document_id=%s input_characters=%s candidate_count=%s filtered_empty=%s filtered_by_size=%s filtered_duplicate=%s final_chunk_count=%s invalid_chunks=%s",
+            parsed_document.summary.document_id,
+            chunker_input_characters,
+            candidate_count,
+            filtered_empty,
+            filtered_by_size,
+            filtered_duplicate,
+            len(chunks),
+            invalid_chunks,
+        )
 
         return ChunkBuildResult(
             document_id=parsed_document.summary.document_id,

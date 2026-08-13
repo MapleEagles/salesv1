@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import sqlite3
 from dataclasses import replace
 from pathlib import Path
@@ -21,6 +22,8 @@ from src.ingestion.pdf_parser import ParsedPDFDocument
 from src.services.document_service import utc_now_iso
 from src.services.structure_service import StructureService
 
+logger = logging.getLogger(__name__)
+
 
 class ChunkService:
     def __init__(self, database_path: Path) -> None:
@@ -37,9 +40,23 @@ class ChunkService:
         self.initialize()
         structure_service = StructureService(self.database_path)
         sections = structure_service.list_sections(parsed_document.summary.document_id)
+        logger.info(
+            "Chunk generation input: document_id=%s parser_characters=%s sections=%s",
+            parsed_document.summary.document_id,
+            parsed_document.summary.total_characters,
+            len(sections),
+        )
         builder = ChunkBuilder()
         result = builder.build(parsed_document, sections)
-        self.replace_automatic_chunks(parsed_document.summary.document_id, result.chunks, overwrite_manual)
+        inserted = self.replace_automatic_chunks(parsed_document.summary.document_id, result.chunks, overwrite_manual)
+        logger.info(
+            "Chunk generation complete: document_id=%s candidate_final_chunks=%s sqlite_inserted_chunks=%s warnings=%s invalid_chunks=%s",
+            parsed_document.summary.document_id,
+            result.total_chunks,
+            inserted,
+            len(result.warnings),
+            result.invalid_chunks,
+        )
         return result
 
     def replace_automatic_chunks(
@@ -47,9 +64,10 @@ class ChunkService:
         document_id: str,
         chunks: tuple[KnowledgeChunk, ...],
         overwrite_manual: bool = False,
-    ) -> None:
+    ) -> int:
         self.initialize()
         now = utc_now_iso()
+        inserted_count = 0
         with connect_database(self.database_path) as connection:
             try:
                 connection.execute("BEGIN")
@@ -62,10 +80,18 @@ class ChunkService:
                     insert_chunk = self._avoid_manual_order_collision(chunk, occupied_orders)
                     occupied_orders.add((insert_chunk.section_id, insert_chunk.chunk_order))
                     self._insert_chunk(connection, insert_chunk, now)
+                    inserted_count += 1
                 connection.commit()
             except sqlite3.DatabaseError:
                 connection.rollback()
                 raise
+        logger.info(
+            "SQLite inserted chunk count: document_id=%s inserted=%s overwrite_manual=%s",
+            document_id,
+            inserted_count,
+            overwrite_manual,
+        )
+        return inserted_count
 
     def list_chunks(
         self,

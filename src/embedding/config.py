@@ -38,8 +38,9 @@ class ApiKeyResolution:
 
 @dataclass(frozen=True)
 class EmbeddingConfig:
-    provider: str = "openai"
-    model_name: str = "text-embedding-3-small"
+    provider: str = "ollama"
+    model_name: str = "bge-m3:latest"
+    base_url: str = "http://127.0.0.1:11434"
     batch_size: int = 64
     retry_count: int = 3
     timeout_seconds: float = 30.0
@@ -78,9 +79,24 @@ def openai_api_diagnostics() -> dict[str, str]:
 
 
 def get_embedding_config() -> EmbeddingConfig:
+    load_dotenv(DOTENV_PATH, override=False)
+    provider = (os.getenv("EMBEDDING_PROVIDER", "ollama") or "ollama").strip().lower()
+    if provider not in {"openai", "ollama"}:
+        raise RuntimeError("EMBEDDING_PROVIDER must be either 'openai' or 'ollama'.")
+    if provider == "openai":
+        model_name = os.getenv("OPENAI_EMBEDDING_MODEL", "text-embedding-3-small") or "text-embedding-3-small"
+    else:
+        model_name = os.getenv("OLLAMA_EMBEDDING_MODEL", "bge-m3:latest") or "bge-m3:latest"
+    cleaned_model_name = model_name.strip()
+    if not cleaned_model_name:
+        raise RuntimeError("Configured embedding model must not be blank.")
+    base_url = (os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434") or "http://127.0.0.1:11434").strip().rstrip("/")
+    if not base_url:
+        raise RuntimeError("OLLAMA_BASE_URL must not be blank.")
     return EmbeddingConfig(
-        provider=os.getenv("EMBEDDING_PROVIDER", "openai"),
-        model_name=os.getenv("OPENAI_EMBEDDING_MODEL", "text-embedding-3-small") or "text-embedding-3-small",
+        provider=provider,
+        model_name=cleaned_model_name,
+        base_url=base_url,
         batch_size=int(os.getenv("EMBEDDING_BATCH_SIZE", "64")),
         retry_count=int(os.getenv("EMBEDDING_RETRY_COUNT", "3")),
         timeout_seconds=float(os.getenv("EMBEDDING_TIMEOUT_SECONDS", "30")),

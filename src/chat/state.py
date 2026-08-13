@@ -79,16 +79,20 @@ def evaluate_chat_workspace_readiness(
     api_configured: bool,
     generation_model: str | None,
     embedding_model: str | None,
+    generation_provider: str = "openai",
+    embedding_provider: str = "openai",
 ) -> ChatWorkspaceReadiness:
     messages: list[str] = []
+    generation_provider = generation_provider.strip().lower()
+    embedding_provider = embedding_provider.strip().lower()
     if vector_count <= 0:
         messages.append("The active vector collection is unavailable or empty. Build the vector index first.")
-    if not api_configured:
+    if (generation_provider == "openai" or embedding_provider == "openai") and not api_configured:
         messages.append("OPENAI_API_KEY is not configured.")
     if not generation_model or not generation_model.strip():
-        messages.append("OPENAI_GENERATION_MODEL is not configured.")
+        messages.append("Configured generation model is not configured.")
     if not embedding_model or not embedding_model.strip():
-        messages.append("OPENAI_EMBEDDING_MODEL is not configured.")
+        messages.append("Configured embedding model is not configured.")
     return ChatWorkspaceReadiness(can_submit=not messages, messages=tuple(messages))
 
 

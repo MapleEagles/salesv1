@@ -71,6 +71,11 @@ class RetrievalDiagnostics:
     active_provider: str | None = None
     active_model: str | None = None
     active_dimension: int | None = None
+    active_collection_name: str | None = None
+    provider_dimension_before_embed: int | None = None
+    active_collection_stored_dimension: int | None = None
+    chroma_collection_count: int | None = None
+    raw_returned: int = 0
     fetched: int = 0
     after_filters: int = 0
     after_deduplication: int = 0
